@@ -656,8 +656,8 @@ export const UniversalControlsOverlay: React.FC<UniversalControlsOverlayProps> =
   };
 
   const handleScreenLookDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    // Never hijack real desktop mouse clicks — let them reach the game canvas natively
-    if (e.pointerType === 'mouse' && !isTouchEnv) return;
+    // Never hijack real mouse clicks — including on touchscreen laptops and Chromebooks
+    if (e.pointerType === 'mouse') return;
     e.preventDefault();
     if (lookPointerRef.current) return;
     lookPointerRef.current = {

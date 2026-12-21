@@ -4,6 +4,8 @@ import {
   buildGameHostUrl,
   buildThumbUrl,
   filterAndSortCatalog,
+  isCloudStreamSource,
+  shouldAutoShowControls,
   type CatalogItem,
 } from './catalogUtils.ts';
 
@@ -65,6 +67,12 @@ describe('catalogUtils', () => {
     );
     assert.equal(buildThumbUrl({ source: 'playtab', path: 'http://insecure.example/a.png' }), null);
     assert.equal(buildThumbUrl(null), null);
+    assert.equal(isCloudStreamSource('frogproxy'), true);
+    assert.equal(isCloudStreamSource('nowgg'), true);
+    assert.equal(isCloudStreamSource('noah'), false);
+    assert.equal(shouldAutoShowControls('frogproxy'), false);
+    assert.equal(shouldAutoShowControls('nowgg'), false);
+    assert.equal(shouldAutoShowControls('truffled'), true);
   });
 
   it('filters by search, source, category, and favorites', () => {

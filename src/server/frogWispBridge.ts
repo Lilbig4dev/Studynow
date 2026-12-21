@@ -177,16 +177,23 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
     #stage {
       position: fixed;
       inset: 0;
+      z-index: 1;
       width: 100%;
       height: 100%;
       background: #000;
+      pointer-events: auto;
+      touch-action: auto;
     }
     #proxyframe {
+      position: relative;
+      z-index: 1;
       width: 100%;
       height: 100%;
       border: 0;
       display: block;
       background: #000;
+      pointer-events: auto;
+      touch-action: auto;
     }
     #loader {
       position: fixed;
@@ -203,6 +210,7 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
     }
     #loader.hidden {
       opacity: 0;
+      visibility: hidden;
       pointer-events: none;
     }
     .spinner {
@@ -268,46 +276,13 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       max-width: 440px;
       text-align: center;
     }
-    #mini-switch {
-      position: fixed;
-      right: 12px;
-      bottom: 12px;
-      z-index: 30;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 8px;
-      border-radius: 10px;
-      background: rgba(13, 17, 26, 0.82);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      backdrop-filter: blur(8px);
-      font-size: 11px;
-      color: #cbd5e1;
-      opacity: 0.78;
-      transition: opacity 0.2s ease;
-    }
-    #mini-switch:hover {
-      opacity: 1;
-    }
-    #mini-switch select,
-    #mini-switch button {
-      background: rgba(5, 7, 11, 0.9);
-      color: #f8fafc;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 6px;
-      height: 24px;
-      padding: 0 7px;
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-    }
   </style>
 </head>
 <body>
   <div id="stage">
     <iframe
       id="proxyframe"
-      allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; microphone"
+      allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; microphone; xr-spatial-tracking; cross-origin-isolated"
       allowfullscreen
     ></iframe>
   </div>
@@ -324,13 +299,6 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       <button type="button" id="loader-retry" class="primary">Reconnect</button>
     </div>
     <div id="error-box"></div>
-  </div>
-
-  <div id="mini-switch">
-    <span>Server:</span>
-    <select id="mini-server" aria-label="Switch relay server"></select>
-    <select id="mini-target" aria-label="Switch target"></select>
-    <button type="button" id="mini-reload">Reload</button>
   </div>
 
   <script>
@@ -362,9 +330,7 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       }
 
       populateSelect(document.getElementById("loader-server"), CFG.servers, CFG.serverId);
-      populateSelect(document.getElementById("mini-server"), CFG.servers, CFG.serverId);
       populateSelect(document.getElementById("loader-target"), CFG.targets, CFG.targetId);
-      populateSelect(document.getElementById("mini-target"), CFG.targets, CFG.targetId);
 
       function navigateConfig(serverId, targetId) {
         var next = "/7f5m14/play?server=" + encodeURIComponent(serverId) + "&target=" + encodeURIComponent(targetId);
@@ -374,19 +340,10 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       document.getElementById("loader-server").addEventListener("change", function (e) {
         navigateConfig(e.target.value, CFG.targetId);
       });
-      document.getElementById("mini-server").addEventListener("change", function (e) {
-        navigateConfig(e.target.value, CFG.targetId);
-      });
       document.getElementById("loader-target").addEventListener("change", function (e) {
         navigateConfig(CFG.serverId, e.target.value);
       });
-      document.getElementById("mini-target").addEventListener("change", function (e) {
-        navigateConfig(CFG.serverId, e.target.value);
-      });
       document.getElementById("loader-retry").addEventListener("click", function () {
-        navigateConfig(CFG.serverId, CFG.targetId);
-      });
-      document.getElementById("mini-reload").addEventListener("click", function () {
         navigateConfig(CFG.serverId, CFG.targetId);
       });
 
@@ -424,6 +381,7 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       }
 
       function showError(msg) {
+        loader.style.display = "flex";
         loader.classList.remove("hidden");
         statusTitle.textContent = "Server connection failed";
         statusSub.textContent = "Try switching to another server below or reload.";
@@ -433,11 +391,25 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
 
       var settled = false;
       var slowTimer = null;
+      var hideTimer = null;
+      function focusGameFrame() {
+        try {
+          frameEl.focus();
+          if (frameEl.contentWindow) frameEl.contentWindow.focus();
+        } catch (e) {}
+      }
       function markLoaded() {
         if (settled) return;
         settled = true;
         if (slowTimer) clearTimeout(slowTimer);
         loader.classList.add("hidden");
+        if (hideTimer) clearTimeout(hideTimer);
+        hideTimer = setTimeout(function () {
+          if (loader.classList.contains("hidden")) {
+            loader.style.display = "none";
+          }
+        }, 280);
+        focusGameFrame();
       }
 
       (async function boot() {
@@ -468,6 +440,13 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
                   ctx.window.alert = function (msg) {
                     console.warn("[proxy alert suppressed]", msg);
                   };
+                  var passiveFocus = function () {
+                    try {
+                      ctx.window.focus();
+                    } catch (e) {}
+                  };
+                  ctx.window.addEventListener("pointerdown", passiveFocus, { capture: true, passive: true });
+                  ctx.window.addEventListener("touchstart", passiveFocus, { capture: true, passive: true });
                 }
               } catch (e) {}
             });
@@ -491,6 +470,29 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
               statusSub.textContent = "If this server is busy, pick another server above.";
             }
           }, 9000);
+
+          var healthTimer = setInterval(function () {
+            try {
+              var doc = frameEl.contentDocument;
+              if (!doc || !doc.body) return;
+              var txt = doc.body.innerText || "";
+              if (
+                txt.indexOf("An unexpected error has occurred") !== -1 ||
+                txt.indexOf("No sweat, try out these top-performing games instead") !== -1 ||
+                txt.indexOf("Internal Service Worker Error:") !== -1 ||
+                txt.indexOf("couldn't get file from target") !== -1
+              ) {
+                clearInterval(healthTimer);
+                showError(
+                  "The upstream cloud server (" +
+                    CFG.targetId +
+                    " via " +
+                    CFG.serverLabel +
+                    ") returned a session error right now. Try switching servers above or reconnecting."
+                );
+              }
+            } catch (e) {}
+          }, 1500);
 
           frame.go(CFG.targetUrl);
         } catch (err) {

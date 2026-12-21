@@ -9,7 +9,13 @@ import {
   Layers,
   Gamepad2,
 } from 'lucide-react';
-import { buildGameHostUrl, type CatalogItem, type SourceKey } from '../utils/catalogUtils';
+import {
+  buildGameHostUrl,
+  isCloudStreamSource,
+  shouldAutoShowControls,
+  type CatalogItem,
+  type SourceKey,
+} from '../utils/catalogUtils';
 import { openAboutBlankCloak } from '../utils/cloakManager';
 import { UniversalControlsOverlay } from './UniversalControlsOverlay';
 import { detectTouchDevice } from '../utils/universalControls';
@@ -33,7 +39,14 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showControls, setShowControls] = useState<boolean>(() => detectTouchDevice());
+  const [showControls, setShowControls] = useState<boolean>(() => {
+    const initialSource =
+      item && preferredSource
+        ? item.sources.find((src) => src.s === preferredSource) || item.sources[0]
+        : item?.sources[0];
+    if (initialSource && !shouldAutoShowControls(initialSource.s)) return false;
+    return detectTouchDevice();
+  });
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const nativeFsActiveRef = useRef(false);
@@ -58,10 +71,15 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
       item && preferredSource
         ? item.sources.findIndex((src) => src.s === preferredSource)
         : -1;
-    setSourceIndex(matchedIdx >= 0 ? matchedIdx : 0);
+    const nextIdx = matchedIdx >= 0 ? matchedIdx : 0;
+    const nextSource = item?.sources[nextIdx] || item?.sources[0];
+    setSourceIndex(nextIdx);
     setReloadNonce(0);
     setIsLoading(true);
     setIsFullscreen(false);
+    setShowControls(
+      nextSource && !shouldAutoShowControls(nextSource.s) ? false : detectTouchDevice()
+    );
     nativeFsActiveRef.current = false;
   }, [item, preferredSource]);
 
@@ -164,6 +182,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
   if (!item) return null;
 
   const activeSource = item.sources[sourceIndex] || item.sources[0];
+  const isCloudStream = isCloudStreamSource(activeSource.s);
   const hostUrl = buildGameHostUrl(activeSource.s, activeSource.p);
   const frameSrc = reloadNonce > 0 ? `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_r=${reloadNonce}` : hostUrl;
 
@@ -232,9 +251,13 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
 
   const handleSwitchSource = (idx: number) => {
     if (idx === sourceIndex) return;
+    const nextSource = item.sources[idx];
     setIsLoading(true);
     setSourceIndex(idx);
     setReloadNonce(0);
+    if (nextSource && !shouldAutoShowControls(nextSource.s)) {
+      setShowControls(false);
+    }
   };
 
   const handleLaunchCloak = () => {
@@ -390,14 +413,16 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
           </button>
         )}
 
-        <UniversalControlsOverlay
-          iframeRef={iframeRef}
-          isFullscreen={isFullscreen}
-          defaultPreset={item.cat === 'Shooter' || item.cat === 'Action' ? 'dual-stick' : 'dpad'}
-          defaultMoveScheme="wasd"
-          showPanel={showControls}
-          onTogglePanel={() => setShowControls((v) => !v)}
-        />
+        {(!isCloudStream || showControls) && (
+          <UniversalControlsOverlay
+            iframeRef={iframeRef}
+            isFullscreen={isFullscreen}
+            defaultPreset={item.cat === 'Shooter' || item.cat === 'Action' ? 'dual-stick' : 'dpad'}
+            defaultMoveScheme="wasd"
+            showPanel={showControls}
+            onTogglePanel={() => setShowControls((v) => !v)}
+          />
+        )}
 
         {isLoading && (
           <div className="absolute inset-0 z-10 bg-[#07090f] flex flex-col items-center justify-center gap-3 pointer-events-none">
@@ -421,9 +446,16 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
               // ignore focus error
             }
           }}
+          onPointerDown={() => {
+            try {
+              iframeRef.current?.focus();
+            } catch {
+              // ignore focus error
+            }
+          }}
           sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
           allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; xr-spatial-tracking; microphone; cross-origin-isolated"
-          className="w-full h-full border-0 block bg-black"
+          className="relative z-0 w-full h-full border-0 block bg-black pointer-events-auto"
         />
       </div>
     </div>

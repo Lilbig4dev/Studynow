@@ -99,6 +99,14 @@ export function buildGameHostUrl(source: SourceKey, rawPath: string): string {
   return `/host/${source}${clean}`;
 }
 
+export function isCloudStreamSource(source: SourceKey | string): boolean {
+  return source === 'frogproxy' || source === 'nowgg';
+}
+
+export function shouldAutoShowControls(source: SourceKey | string): boolean {
+  return !isCloudStreamSource(source);
+}
+
 export function buildThumbUrl(thumb: CatalogThumb | null): string | null {
   if (!thumb || !thumb.path) return null;
   if (/^https:\/\//i.test(thumb.path)) {
