@@ -1,0 +1,10 @@
+{
+  "name": "StudyMath",
+  "description": "Premium educational math portal and game hub featuring high-performance games, stealth tab cloaking, math solvers, and an interactive meme soundboard.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
