@@ -18,7 +18,7 @@ import {
 } from '../utils/catalogUtils';
 import { openAboutBlankCloak } from '../utils/cloakManager';
 import { UniversalControlsOverlay } from './UniversalControlsOverlay';
-import { detectTouchDevice } from '../utils/universalControls';
+import { detectTouchDevice, getRecommendedControls } from '../utils/universalControls';
 
 interface GamePlayerModalProps {
   item: CatalogItem | null;
@@ -183,6 +183,12 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
 
   const activeSource = item.sources[sourceIndex] || item.sources[0];
   const isCloudStream = isCloudStreamSource(activeSource.s);
+  const recommendedControls = getRecommendedControls({
+    id: item.id,
+    title: item.title,
+    cat: item.cat,
+    source: activeSource.s,
+  });
   const hostUrl = buildGameHostUrl(activeSource.s, activeSource.p);
   const frameSrc = reloadNonce > 0 ? `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_r=${reloadNonce}` : hostUrl;
 
@@ -417,8 +423,10 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
           <UniversalControlsOverlay
             iframeRef={iframeRef}
             isFullscreen={isFullscreen}
-            defaultPreset={item.cat === 'Shooter' || item.cat === 'Action' ? 'dual-stick' : 'dpad'}
-            defaultMoveScheme="wasd"
+            defaultPreset={recommendedControls.preset}
+            defaultMoveScheme={recommendedControls.moveScheme}
+            defaultTurnMode={recommendedControls.turnMode}
+            defaultFireMode={recommendedControls.fireMode}
             showPanel={showControls}
             onTogglePanel={() => setShowControls((v) => !v)}
           />

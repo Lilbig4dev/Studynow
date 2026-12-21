@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyControllerName,
+  getRecommendedControls,
   mapGamepadStateToActions,
 } from './universalControls.ts';
 
@@ -152,5 +153,66 @@ describe('universalControls', () => {
     );
     assert.deepEqual(released.mouseButtons, []);
     assert.ok(!released.heldKeys.some((k) => k.code === 'ControlLeft'));
+  });
+
+  it('selects optimal default mobile controls for VR/3D webports, classic FPS, arcade, and puzzle games', () => {
+    for (const game of [
+      { id: 'lethal-ape-webport', title: 'Lethal Ape, Webport', cat: 'Arcade', source: 'truffled' },
+      { id: 'capuchin-webport', title: 'Capuchin, Webport', cat: 'Arcade', source: 'truffled' },
+      { id: 'gorilla-tag-webport', title: 'Gorilla Tag, Webport', cat: 'Arcade', source: 'truffled' },
+      { id: 'minecraft', title: 'Minecraft', cat: 'Arcade', source: 'truffled' },
+    ]) {
+      assert.deepEqual(getRecommendedControls(game), {
+        preset: 'dual-stick',
+        moveScheme: 'wasd',
+        turnMode: 'pitch-yaw',
+        fireMode: 'lmb',
+      });
+    }
+
+    assert.deepEqual(
+      getRecommendedControls({ id: 'doom', title: 'DOOM', cat: 'Shooter', source: 'doszone' }),
+      {
+        preset: 'dual-stick',
+        moveScheme: 'strafe',
+        turnMode: 'yaw-only',
+        fireMode: 'lmb-ctrl',
+      }
+    );
+
+    assert.deepEqual(
+      getRecommendedControls({ id: 'slope', title: 'Slope', cat: 'Platformer', source: 'playtab' }),
+      {
+        preset: 'dpad',
+        moveScheme: 'universal',
+        turnMode: 'pitch-yaw',
+        fireMode: 'lmb',
+      }
+    );
+
+    assert.deepEqual(
+      getRecommendedControls({ id: 'chess', title: 'Chess', cat: 'Puzzle', source: 'playtab' }),
+      {
+        preset: 'mouse',
+        moveScheme: 'universal',
+        turnMode: 'pitch-yaw',
+        fireMode: 'lmb',
+      }
+    );
+  });
+
+  it('sends both WASD and Arrow keys in universal moveScheme for maximum game compatibility', () => {
+    const emptyButtons = () => Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
+    const snap = mapGamepadStateToActions(
+      { id: 'Xbox', connected: true, axes: [-0.9, -0.9, 0, 0], buttons: emptyButtons() },
+      { moveScheme: 'universal' }
+    );
+    const codes = new Set(snap.heldKeys.map((k) => k.code));
+    assert.ok(codes.has('KeyW'));
+    assert.ok(codes.has('ArrowUp'));
+    assert.ok(codes.has('KeyA'));
+    assert.ok(codes.has('ArrowLeft'));
+    assert.ok(!codes.has('KeyS'));
+    assert.ok(!codes.has('KeyD'));
   });
 });

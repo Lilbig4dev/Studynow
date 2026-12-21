@@ -289,15 +289,34 @@ function setCachedRangeChunk(
   rangeChunkBytes += entry.buf.byteLength;
 }
 
-function resolveBinaryContentType(source: GameSourceId, cleanPath: string, upstreamType: string): string {
+function resolveBinaryContentType(
+  source: GameSourceId,
+  cleanPath: string,
+  upstreamType: string,
+  upstreamEncoding?: string | null
+): string {
   const pathOnly = cleanPath.split('?')[0].toLowerCase();
-  if (pathOnly.endsWith('.wasm') || pathOnly.endsWith('.wasm.ea')) return 'application/wasm';
-  if (pathOnly.endsWith('.js') || pathOnly.endsWith('.js.ea') || pathOnly.endsWith('.mjs')) {
+  const isGzipEncoded = (upstreamEncoding || '').toLowerCase().includes('gzip');
+  if (
+    pathOnly.endsWith('.wasm') ||
+    pathOnly.endsWith('.wasm.ea') ||
+    (!isGzipEncoded && pathOnly.endsWith('.wasm.gz'))
+  ) {
+    return 'application/wasm';
+  }
+  if (
+    pathOnly.endsWith('.js') ||
+    pathOnly.endsWith('.js.ea') ||
+    pathOnly.endsWith('.mjs') ||
+    (!isGzipEncoded && pathOnly.endsWith('.js.gz'))
+  ) {
     return 'application/javascript; charset=utf-8';
   }
+  if (!isGzipEncoded && pathOnly.endsWith('.data.gz')) return 'application/octet-stream';
   if (pathOnly.endsWith('.css')) return 'text/css; charset=utf-8';
   if (pathOnly.endsWith('.json')) return 'application/json; charset=utf-8';
   if (pathOnly.endsWith('.jsdos') || pathOnly.endsWith('.zip')) return 'application/zip';
+  if (source === 'truffled' && pathOnly.endsWith('.data')) return 'application/octet-stream';
   return upstreamType || 'application/octet-stream';
 }
 
@@ -947,6 +966,23 @@ async function startServer() {
       return;
     }
 
+    const reqPathLower = target.cleanPath.split('?')[0].toLowerCase();
+    // Noah's Gorilla Tag HTML points to a dead 404 jsDelivr repo; redirect to the working Truffled build
+    if (target.source === 'noah' && reqPathLower === '/library/161.html') {
+      res.redirect(302, '/host/truffled/games/gtag/index.html');
+      return;
+    }
+    // Capuchin's upstream ServiceWorker tries to cache unsplit 404 files and clones 20MB parts in RAM
+    if (target.source === 'truffled' && reqPathLower === '/games/capuchinbog/serviceworker.js') {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(
+        'self.addEventListener("install",()=>self.skipWaiting());self.addEventListener("activate",e=>e.waitUntil(self.registration.unregister()));'
+      );
+      return;
+    }
+
     const hasRangeHeader = typeof req.headers.range === 'string';
     const isBinaryPath = isImmutableBinaryAssetPath(target.cleanPath);
     const parsedReqRange = hasRangeHeader ? parseByteRange(req.headers.range as string) : null;
@@ -1114,7 +1150,8 @@ async function startServer() {
         const ct = resolveBinaryContentType(
           target.source,
           target.cleanPath,
-          upstream.headers.get('content-type') || ''
+          upstream.headers.get('content-type') || '',
+          upstream.headers.get('content-encoding')
         );
         const ce = upstream.headers.get('content-encoding');
         const cl = upstream.headers.get('content-length');
@@ -1194,6 +1231,31 @@ async function startServer() {
 
         const isIsolatedWasmTool = isIsolatedHostSource(target.source, target.cleanPath);
 
+        // Optimize Capuchin WebGL loader: disable broken SW, fetch parts in parallel, avoid 360MB RAM copy, show MB progress
+        if (target.source === 'truffled' && reqPathLower === '/games/capuchinbog/index.html') {
+          html = html
+            .replace(
+              'if("serviceWorker"in navigator)navigator.serviceWorker.register("ServiceWorker.js");',
+              'if("serviceWorker"in navigator){navigator.serviceWorker.getRegistrations().then(rs=>rs.forEach(r=>{if(r.scope.includes("CapuchinBog"))r.unregister();})).catch(()=>{});}'
+            )
+            .replace(
+              'function sp(r){fl.style.width=Math.min(Math.round(r*100),100)+"%"}',
+              'const pt=document.createElement("div");pt.style.cssText="position:relative;z-index:1;color:#e2e8f0;font-size:13px;font-weight:700;text-shadow:0 1px 4px #000";document.getElementById("ls").appendChild(pt);function sp(r,msg){const pct=Math.min(Math.round(r*100),100);fl.style.width=pct+"%";pt.textContent=msg||(pct>=90?"Starting Capuchin... "+pct+"%":"Loading Capuchin... "+pct+"%")}'
+            )
+            .replace(
+              'async function sf(name,cnt,up){const sz=await Promise.all(Array.from({length:cnt},(_,i)=>fetch(B+"/"+name+".part"+(i+1),{method:"HEAD"}).then(r=>r.ok?+r.headers.get("Content-Length")||0:0).catch(()=>0)));const tot=sz.reduce((a,b)=>a+b,0),bu=[];let ld=0;for(let i=1;i<=cnt;i++){const d=await gf(B+"/"+name+".part"+i,l=>up(name,ld+l,tot||1));ld+=d.length;up(name,ld,tot||1);bu.push(d)}const o=new Uint8Array(ld);let f=0;for(const b of bu){o.set(b,f);f+=b.length}return o}',
+              'async function sf(name,cnt,up){const sz=await Promise.all(Array.from({length:cnt},(_,i)=>fetch(B+"/"+name+".part"+(i+1),{method:"HEAD"}).then(r=>r.ok?+r.headers.get("Content-Length")||0:0).catch(()=>0)));const tot=sz.reduce((a,b)=>a+b,0),bu=new Array(cnt),pg=new Array(cnt).fill(0);let nx=0;const sum=()=>pg.reduce((a,b)=>a+b,0);const worker=async()=>{while(nx<cnt){const i=nx++;const d=await gf(B+"/"+name+".part"+(i+1),l=>{pg[i]=l;up(name,sum(),tot||1)});pg[i]=d.length;bu[i]=d;up(name,sum(),tot||1)}};await Promise.all(Array.from({length:Math.min(4,cnt)},worker));return bu}'
+            )
+            .replace(
+              'const bl=(d,m)=>URL.createObjectURL(new Blob([d],{type:m}));',
+              'const bl=(d,m)=>URL.createObjectURL(new Blob(Array.isArray(d)?d:[d],{type:m}));'
+            )
+            .replace(
+              'sp(sT>0?sL/sT*.85:0)',
+              'const _r=sT>0?sL/sT*.85:0;sp(_r,"Loading Capuchin... "+(sL/1048576).toFixed(1)+" / "+(sT/1048576).toFixed(1)+" MB ("+Math.round(_r*100)+"%)")'
+            );
+        }
+
         const rewritten = rewriteGameHtml(html, target.source);
         if (target.source === 'doszone') {
           setCachedDosZonePage(target.cleanPath, { html: rewritten });
@@ -1212,8 +1274,13 @@ async function startServer() {
 
       // Binary / JS / CSS / WASM / .swf / .data / .pck / .jsdos / media passthrough
       const isIsolatedWasmAsset = isIsolatedHostSource(target.source, target.cleanPath);
-      const resolvedCt = resolveBinaryContentType(target.source, target.cleanPath, rawContentType);
       const upstreamEncoding = upstream.headers.get('content-encoding');
+      const resolvedCt = resolveBinaryContentType(
+        target.source,
+        target.cleanPath,
+        rawContentType,
+        upstreamEncoding
+      );
       const rawLength = Number(upstream.headers.get('content-length') || '0');
       const isEngineAsset =
         ((target.source === 'doszone-br' && /^\/js-dos\//i.test(target.cleanPath)) ||

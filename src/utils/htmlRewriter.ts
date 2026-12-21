@@ -483,7 +483,9 @@ try {
   var nativeDpr = Number(window.devicePixelRatio) || 1;
   var turboDprCap = false;
   var applyPerfStyle = function(enableTurbo) {
-    turboDprCap = Boolean(enableTurbo);
+    var next = Boolean(enableTurbo);
+    var changed = turboDprCap !== next;
+    turboDprCap = next;
     try {
       var canvases = document.querySelectorAll('canvas');
       for (var ci = 0; ci < canvases.length; ci++) {
@@ -492,7 +494,9 @@ try {
       if (document.documentElement) {
         document.documentElement.classList.toggle('studymath-turbo', turboDprCap);
       }
-      window.dispatchEvent(new Event('resize'));
+      if (changed) {
+        window.dispatchEvent(new Event('resize'));
+      }
     } catch(e) {}
   };
   if (!realDprDesc || realDprDesc.configurable) {

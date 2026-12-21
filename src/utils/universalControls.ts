@@ -1,5 +1,5 @@
 export type ControlPresetId = 'dpad' | 'dual-stick' | 'mouse';
-export type MoveKeyScheme = 'strafe' | 'arrows' | 'wasd';
+export type MoveKeyScheme = 'universal' | 'strafe' | 'arrows' | 'wasd';
 export type FireKeyMode = 'lmb' | 'lmb-ctrl';
 export type GamepadBridgeMode = 'hybrid' | 'native';
 
@@ -83,6 +83,77 @@ export interface VirtualCursorState {
   buttonsMask?: number;
 }
 
+export interface RecommendedControlConfig {
+  preset: ControlPresetId;
+  moveScheme: MoveKeyScheme;
+  turnMode: 'yaw-only' | 'pitch-yaw';
+  fireMode: FireKeyMode;
+}
+
+/**
+ * Picks ideal default mobile/controller layout for any catalog game so
+ * 3D/VR webports (Lethal Ape, Capuchin, Gorilla Tag, Minecraft, GTA, Horror),
+ * classic FPS (DOOM, Wolfenstein, Quake), and Arcade/Platformer games all
+ * work instantly without manual reconfiguration.
+ */
+export function getRecommendedControls(game: {
+  title?: string;
+  cat?: string;
+  id?: string;
+  source?: string;
+}): RecommendedControlConfig {
+  const hay = `${game.id || ''} ${game.title || ''}`.toLowerCase();
+  const cat = (game.cat || '').toLowerCase();
+
+  const isClassicFps =
+    /\b(doom|wolfenstein|wolf3d|wolfendoom|heretic|hexen|duke\s*nukem|quake|blood|shadow\s*warrior|rise\s*of\s*the\s*triad)\b/.test(
+      hay
+    ) ||
+    (game.source === 'doszone' && cat === 'shooter');
+
+  if (isClassicFps) {
+    return {
+      preset: 'dual-stick',
+      moveScheme: 'strafe',
+      turnMode: 'yaw-only',
+      fireMode: 'lmb-ctrl',
+    };
+  }
+
+  const isModern3dOrVr =
+    /\b(lethal\s*ape|capuchin|gorilla\s*tag|gtag|lethal\s*company|monkey\s*mischief|apes\s*vs|minecraft|eagler|roblox|gta|grand\s*theft|backrooms|granny|baldi|fnaf|slender|outlast|amnesia|bendy|poppy\s*playtime|hello\s*neighbor|doors|ultra\s*kill|ultrakill|half[-\s]*life|counter[-\s]*strike|cs\s*1\.6|csgo|fortnite|krunker|shell\s*shockers|1v1|pixel\s*gun|fps|vr|3d|first\s*person|horror)\b/.test(
+      hay
+    ) ||
+    cat === 'shooter' ||
+    cat === 'horror' ||
+    cat === 'action';
+
+  if (isModern3dOrVr) {
+    return {
+      preset: 'dual-stick',
+      moveScheme: 'wasd',
+      turnMode: 'pitch-yaw',
+      fireMode: 'lmb',
+    };
+  }
+
+  if (cat.includes('puzzle') || cat.includes('strategy') || cat.includes('card')) {
+    return {
+      preset: 'mouse',
+      moveScheme: 'universal',
+      turnMode: 'pitch-yaw',
+      fireMode: 'lmb',
+    };
+  }
+
+  return {
+    preset: 'dpad',
+    moveScheme: 'universal',
+    turnMode: 'pitch-yaw',
+    fireMode: 'lmb',
+  };
+}
+
 /**
  * Maps a live W3C Standard Gamepad snapshot into zero-lag keyboard + mouse actions.
  * - Left Stick: Movement ONLY (in 'strafe' mode sends W+ArrowUp, S+ArrowDown, A+Comma, D+Period — NEVER ArrowLeft/ArrowRight so it never turns!)
@@ -139,7 +210,25 @@ export function mapGamepadStateToActions(
   const moveLeft = lx < -deadzone || btn(14);
   const moveRight = lx > deadzone || btn(15);
 
-  if (moveScheme === 'strafe') {
+  if (moveScheme === 'universal') {
+    // Sends both WASD and Arrow keys so Arcade, Platformer, Racing, Unity & HTML5 games all move instantly
+    if (moveUp) {
+      addKey(KEY_DEFS.KeyW);
+      addKey(KEY_DEFS.ArrowUp);
+    }
+    if (moveDown) {
+      addKey(KEY_DEFS.KeyS);
+      addKey(KEY_DEFS.ArrowDown);
+    }
+    if (moveLeft) {
+      addKey(KEY_DEFS.KeyA);
+      addKey(KEY_DEFS.ArrowLeft);
+    }
+    if (moveRight) {
+      addKey(KEY_DEFS.KeyD);
+      addKey(KEY_DEFS.ArrowRight);
+    }
+  } else if (moveScheme === 'strafe') {
     // Universal FPS / DOOM / DOS / Modern mode:
     // Forward/Back send BOTH W/S and Up/Down arrows; Left/Right send A/D and Doom's , / . strafe keys.
     // NEVER sends ArrowLeft or ArrowRight so the Left Stick strictly moves and never turns.
@@ -232,25 +321,126 @@ export interface IframeTarget {
   el: HTMLElement;
 }
 
-export function resolveIframeGameTarget(iframe: HTMLIFrameElement | null): IframeTarget | null {
-  if (!iframe) return null;
+function findBestCanvas(doc: Document): HTMLElement | null {
+  const locked = doc.pointerLockElement as HTMLElement | null;
+  if (locked && locked.isConnected) return locked;
+
+  const canvases = Array.from(doc.querySelectorAll('canvas'));
+  let best: HTMLElement | null = null;
+  let bestArea = -1;
+  for (const c of canvases) {
+    if (!c.isConnected) continue;
+    const rect = c.getBoundingClientRect();
+    const area = rect.width * rect.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = c;
+    }
+  }
+  if (best && bestArea > 0) return best;
+
+  const named = (doc.getElementById('unity-canvas') ||
+    doc.getElementById('canvas') ||
+    doc.getElementById('cv')) as HTMLElement | null;
+  if (named && named.isConnected) return named;
+
+  return best || (doc.getElementById('game') as HTMLElement | null) || null;
+}
+
+/**
+ * Resolves the deepest reachable same-origin game document & largest visible canvas,
+ * recursing through wrapper iframes (PlayTab / Noah / Basket / custom shells).
+ */
+export function resolveIframeGameTarget(iframe: HTMLIFrameElement | null, depth = 0): IframeTarget | null {
+  if (!iframe || depth > 4) return null;
   try {
     const win = iframe.contentWindow;
     const doc = iframe.contentDocument || win?.document;
     if (!win || !doc) return null;
-    const candidate =
-      (doc.pointerLockElement as HTMLElement | null) ||
-      doc.getElementById('canvas') ||
-      doc.querySelector('canvas');
-    const el =
-      (candidate && candidate.isConnected ? (candidate as HTMLElement) : null) ||
-      doc.body ||
-      doc.documentElement;
+
+    // Recurse into the largest visible same-origin nested iframe if one wraps the real game canvas
+    const ownCanvas = findBestCanvas(doc);
+    const ownCanvasArea = ownCanvas
+      ? (() => {
+          const r = ownCanvas.getBoundingClientRect();
+          return r.width * r.height;
+        })()
+      : 0;
+
+    const nestedFrames = Array.from(doc.querySelectorAll('iframe'));
+    let bestFrame: HTMLIFrameElement | null = null;
+    let bestFrameArea = 0;
+    for (const nf of nestedFrames) {
+      const r = nf.getBoundingClientRect();
+      const area = r.width * r.height;
+      if (area > bestFrameArea && area >= 200 * 150) {
+        bestFrameArea = area;
+        bestFrame = nf;
+      }
+    }
+    if (bestFrame && bestFrameArea > ownCanvasArea) {
+      const inner = resolveIframeGameTarget(bestFrame, depth + 1);
+      if (inner) return inner;
+    }
+
+    const el = ownCanvas || doc.body || doc.documentElement;
     if (!el) return null;
     return { win, doc, el };
   } catch {
     return null;
   }
+}
+
+function defineEventProp(ev: Event, prop: string, value: unknown): void {
+  try {
+    Object.defineProperty(ev, prop, {
+      configurable: true,
+      get: () => value,
+    });
+  } catch {
+    // ignore non-configurable
+  }
+}
+
+function ensureKeyProps(ev: KeyboardEvent, binding: KeyBinding, isKeyPress = false): KeyboardEvent {
+  const code = isKeyPress && binding.key.length === 1 ? binding.key.charCodeAt(0) : binding.keyCode;
+  if (ev.keyCode !== code) defineEventProp(ev, 'keyCode', code);
+  if (ev.which !== code) defineEventProp(ev, 'which', code);
+  if (isKeyPress && ev.charCode !== code) defineEventProp(ev, 'charCode', code);
+  if (!ev.code && binding.code) defineEventProp(ev, 'code', binding.code);
+  if (!ev.key && binding.key) defineEventProp(ev, 'key', binding.key);
+  return ev;
+}
+
+function ensureMouseMovementProps(ev: MouseEvent, dx: number, dy: number): MouseEvent {
+  if (ev.movementX !== dx) defineEventProp(ev, 'movementX', dx);
+  if (ev.movementY !== dy) defineEventProp(ev, 'movementY', dy);
+  defineEventProp(ev, 'webkitMovementX', dx);
+  defineEventProp(ev, 'webkitMovementY', dy);
+  defineEventProp(ev, 'mozMovementX', dx);
+  defineEventProp(ev, 'mozMovementY', dy);
+  return ev;
+}
+
+const activeModifiersByDoc = new WeakMap<Document, Set<string>>();
+const lastKeyTargetByFrame = new WeakMap<HTMLIFrameElement, Map<string, IframeTarget>>();
+
+function getFrameKeyTargets(iframe: HTMLIFrameElement): Map<string, IframeTarget> {
+  let map = lastKeyTargetByFrame.get(iframe);
+  if (!map) {
+    map = new Map<string, IframeTarget>();
+    lastKeyTargetByFrame.set(iframe, map);
+  }
+  return map;
+}
+
+function getDocMods(doc: Document): Set<string> {
+  let set = activeModifiersByDoc.get(doc);
+  if (!set) {
+    set = new Set<string>();
+    activeModifiersByDoc.set(doc, set);
+  }
+  return set;
 }
 
 function dispatchWithWindowFallback<T extends Event>(
@@ -295,33 +485,98 @@ export function dispatchIframeKey(
   binding: KeyBinding,
   pressed: boolean
 ): boolean {
-  const target = resolveIframeGameTarget(iframe);
-  if (!target) return false;
-  try {
-    if (pressed && target.el.tagName === 'CANVAS' && target.doc.activeElement !== target.el) {
+  let target: IframeTarget | null = null;
+  if (!pressed && iframe) {
+    const saved = getFrameKeyTargets(iframe).get(binding.code);
+    if (saved) {
+      getFrameKeyTargets(iframe).delete(binding.code);
       try {
-        target.el.focus({ preventScroll: true });
+        if (saved.el?.isConnected && saved.win && !saved.win.closed) {
+          target = saved;
+        }
       } catch {
-        // ignore
+        target = null;
       }
     }
+  }
+  if (!target) {
+    target = resolveIframeGameTarget(iframe);
+  }
+  if (!target) return false;
+  if (pressed && iframe) {
+    getFrameKeyTargets(iframe).set(binding.code, target);
+  }
+  try {
+    const mods = getDocMods(target.doc);
+    if (pressed) mods.add(binding.code);
+    else mods.delete(binding.code);
+
+    const shiftKey = mods.has('ShiftLeft') || mods.has('ShiftRight') || binding.code === 'ShiftLeft';
+    const ctrlKey = mods.has('ControlLeft') || mods.has('ControlRight') || binding.code === 'ControlLeft';
+    const altKey = mods.has('AltLeft') || mods.has('AltRight') || binding.code === 'AltLeft';
+
+    if (pressed && target.el.tagName === 'CANVAS' && !target.el.hasAttribute('tabindex')) {
+      target.el.setAttribute('tabindex', '-1');
+    }
+
     const EventCtor = (target.win as Window & { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent || KeyboardEvent;
     const type = pressed ? 'keydown' : 'keyup';
+    const location =
+      binding.code === 'ShiftLeft' || binding.code === 'ControlLeft' || binding.code === 'AltLeft' ? 1 : 0;
+
     dispatchWithWindowFallback(
       target,
       type,
       () =>
-        new EventCtor(type, {
-          key: binding.key,
-          code: binding.code,
-          keyCode: binding.keyCode,
-          which: binding.keyCode,
-          bubbles: true,
-          cancelable: true,
-          view: target.win,
-        } as KeyboardEventInit),
+        ensureKeyProps(
+          new EventCtor(type, {
+            key: binding.key,
+            code: binding.code,
+            keyCode: binding.keyCode,
+            which: binding.keyCode,
+            location,
+            repeat: false,
+            shiftKey: pressed ? shiftKey : mods.has('ShiftLeft') || mods.has('ShiftRight'),
+            ctrlKey: pressed ? ctrlKey : mods.has('ControlLeft') || mods.has('ControlRight'),
+            altKey: pressed ? altKey : mods.has('AltLeft') || mods.has('AltRight'),
+            bubbles: true,
+            cancelable: true,
+            view: target.win,
+          } as KeyboardEventInit),
+          binding,
+          false
+        ),
       true
     );
+
+    // Older Unity / HTML5 / Emscripten / DOS games also listen for keypress on printable keys & Enter/Space
+    const isPrintable = binding.key.length === 1 || binding.code === 'Enter' || binding.code === 'Space';
+    if (pressed && isPrintable) {
+      dispatchWithWindowFallback(
+        target,
+        'keypress',
+        () =>
+          ensureKeyProps(
+            new EventCtor('keypress', {
+              key: binding.key,
+              code: binding.code,
+              keyCode: binding.key.length === 1 ? binding.key.charCodeAt(0) : binding.keyCode,
+              which: binding.key.length === 1 ? binding.key.charCodeAt(0) : binding.keyCode,
+              charCode: binding.key.length === 1 ? binding.key.charCodeAt(0) : binding.keyCode,
+              repeat: false,
+              shiftKey,
+              ctrlKey,
+              altKey,
+              bubbles: true,
+              cancelable: true,
+              view: target.win,
+            } as KeyboardEventInit),
+            binding,
+            true
+          ),
+        true
+      );
+    }
     return true;
   } catch {
     return false;
@@ -370,6 +625,10 @@ export function dispatchIframeMouseMove(
     // For camera turn / look, buttons is ALWAYS 0 so mousemove NEVER accidentally triggers weapon fire
     const buttonsMask = options.isDrag ? (cursorState.buttonsMask ?? 0) : 0;
     const whichVal = buttonsMask > 0 ? 1 : 0;
+    const mods = getDocMods(target.doc);
+    const shiftKey = mods.has('ShiftLeft') || mods.has('ShiftRight');
+    const ctrlKey = mods.has('ControlLeft') || mods.has('ControlRight');
+    const altKey = mods.has('AltLeft') || mods.has('AltRight');
 
     const PointerCtor = (target.win as Window & { PointerEvent?: typeof PointerEvent }).PointerEvent;
     if (typeof PointerCtor === 'function') {
@@ -377,22 +636,31 @@ export function dispatchIframeMouseMove(
         target,
         'pointermove',
         () =>
-          new PointerCtor('pointermove', {
-            bubbles: true,
-            cancelable: true,
-            view: target.win,
-            pointerId: 1,
-            pointerType: 'mouse',
-            isPrimary: true,
-            clientX: cursorState.x,
-            clientY: cursorState.y,
-            movementX: dx,
-            movementY: safeDy,
-            button: buttonsMask > 0 ? 0 : -1,
-            buttons: buttonsMask,
-            which: whichVal,
-          } as PointerEventInit),
-        false
+          ensureMouseMovementProps(
+            new PointerCtor('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              view: target.win,
+              pointerId: 1,
+              pointerType: 'mouse',
+              isPrimary: true,
+              screenX: cursorState.x,
+              screenY: cursorState.y,
+              clientX: cursorState.x,
+              clientY: cursorState.y,
+              movementX: dx,
+              movementY: safeDy,
+              shiftKey,
+              ctrlKey,
+              altKey,
+              button: buttonsMask > 0 ? 0 : -1,
+              buttons: buttonsMask,
+              which: whichVal,
+            } as PointerEventInit),
+            dx,
+            safeDy
+          ),
+        true
       );
     }
 
@@ -401,19 +669,28 @@ export function dispatchIframeMouseMove(
       target,
       'mousemove',
       () =>
-        new MouseCtor('mousemove', {
-          bubbles: true,
-          cancelable: true,
-          view: target.win,
-          clientX: cursorState.x,
-          clientY: cursorState.y,
-          movementX: dx,
-          movementY: safeDy,
-          button: 0,
-          buttons: buttonsMask,
-          which: whichVal,
-        }),
-      false
+        ensureMouseMovementProps(
+          new MouseCtor('mousemove', {
+            bubbles: true,
+            cancelable: true,
+            view: target.win,
+            screenX: cursorState.x,
+            screenY: cursorState.y,
+            clientX: cursorState.x,
+            clientY: cursorState.y,
+            movementX: dx,
+            movementY: safeDy,
+            shiftKey,
+            ctrlKey,
+            altKey,
+            button: 0,
+            buttons: buttonsMask,
+            which: whichVal,
+          }),
+          dx,
+          safeDy
+        ),
+      true
     );
     return true;
   } catch {
@@ -426,16 +703,25 @@ export function dispatchIframeMouseButton(
   button: number,
   pressed: boolean,
   cursorState: VirtualCursorState,
-  options: { emitClick?: boolean } = {}
+  options: { emitClick?: boolean; useHitTest?: boolean } = {}
 ): boolean {
-  const target = resolveIframeGameTarget(iframe);
-  if (!target) return false;
+  const baseTarget = resolveIframeGameTarget(iframe);
+  if (!baseTarget) return false;
   try {
-    const rect = target.el.getBoundingClientRect();
-    const w = Math.max(1, rect.width || target.win.innerWidth || 640);
-    const h = Math.max(1, rect.height || target.win.innerHeight || 480);
+    const rect = baseTarget.el.getBoundingClientRect();
+    const w = Math.max(1, rect.width || baseTarget.win.innerWidth || 640);
+    const h = Math.max(1, rect.height || baseTarget.win.innerHeight || 480);
     const clientX = cursorState.x > 0 ? cursorState.x : rect.left + w / 2;
     const clientY = cursorState.y > 0 ? cursorState.y : rect.top + h / 2;
+
+    const hitEl = options.useHitTest
+      ? ((baseTarget.doc.elementFromPoint(clientX, clientY) as HTMLElement | null) || baseTarget.el)
+      : baseTarget.el;
+    const target: IframeTarget = { win: baseTarget.win, doc: baseTarget.doc, el: hitEl };
+
+    if (pressed && target.el.tagName === 'CANVAS' && !target.el.hasAttribute('tabindex')) {
+      target.el.setAttribute('tabindex', '-1');
+    }
 
     const bit = button === 2 ? 2 : button === 1 ? 4 : 1;
     const curMask = cursorState.buttonsMask ?? 0;
@@ -448,8 +734,11 @@ export function dispatchIframeMouseButton(
     const pointerType = pressed ? 'pointerdown' : 'pointerup';
     const mouseType = pressed ? 'mousedown' : 'mouseup';
     // Standard DOM MouseEvent.which is button + 1 on BOTH down and up (1=left, 2=middle, 3=right).
-    // Sending which=0 on mouseup causes SDL/Emscripten/Boxedwine64/DOS games to ignore the release and keep shooting forever!
     const whichVal = button === 2 ? 3 : button === 1 ? 2 : 1;
+    const mods = getDocMods(target.doc);
+    const shiftKey = mods.has('ShiftLeft') || mods.has('ShiftRight');
+    const ctrlKey = mods.has('ControlLeft') || mods.has('ControlRight');
+    const altKey = mods.has('AltLeft') || mods.has('AltRight');
 
     if (typeof PointerCtor === 'function') {
       dispatchWithWindowFallback(
@@ -466,6 +755,11 @@ export function dispatchIframeMouseButton(
             button,
             buttons: nextMask,
             which: whichVal,
+            shiftKey,
+            ctrlKey,
+            altKey,
+            screenX: clientX,
+            screenY: clientY,
             clientX,
             clientY,
           } as PointerEventInit),
@@ -484,6 +778,11 @@ export function dispatchIframeMouseButton(
           button,
           buttons: nextMask,
           which: whichVal,
+          shiftKey,
+          ctrlKey,
+          altKey,
+          screenX: clientX,
+          screenY: clientY,
           clientX,
           clientY,
         }),
@@ -499,6 +798,11 @@ export function dispatchIframeMouseButton(
           button: 0,
           buttons: nextMask,
           which: 1,
+          shiftKey,
+          ctrlKey,
+          altKey,
+          screenX: clientX,
+          screenY: clientY,
           clientX,
           clientY,
         })
