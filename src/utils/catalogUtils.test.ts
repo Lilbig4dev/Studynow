@@ -8,6 +8,7 @@ import {
   shouldAutoShowControls,
   type CatalogItem,
 } from './catalogUtils.ts';
+import { encodeProxyTargetPath } from './proxyPathCodec.ts';
 
 const SAMPLE: CatalogItem[] = [
   {
@@ -54,16 +55,21 @@ const SAMPLE: CatalogItem[] = [
 describe('catalogUtils', () => {
   it('builds safe internal host and thumb URLs', () => {
     assert.equal(buildGameHostUrl('noah', 'games/ovo.html'), '/host/noah/games/ovo.html');
-    assert.equal(buildGameHostUrl('frogproxy', '/play?server=nyc'), '/7f5m14/play?server=nyc');
+    assert.equal(buildGameHostUrl('frogproxy', '/play?server=nyc'), '/7f5m14/play/nyc/nowggfun');
     assert.equal(
       buildGameHostUrl('frogproxy', '/play?server=tokyo&target=nowgg'),
-      '/7f5m14/play?server=tokyo&target=nowgg'
+      '/7f5m14/play/tokyo/nowgg'
     );
-    assert.equal(buildGameHostUrl('frogproxy', '//evil.example/'), '/7f5m14/play?server=default');
-    assert.equal(buildThumbUrl({ source: 'basket', path: '/images/a.png' }), '/api/thumb/basket/images/a.png');
     assert.equal(
-      buildThumbUrl({ source: 'playtab', path: 'https://images.igdb.com/igdb/image/upload/t_cover_big/co2n91.jpg' }),
-      '/api/thumb/playtab-ext?u=https%3A%2F%2Fimages.igdb.com%2Figdb%2Fimage%2Fupload%2Ft_cover_big%2Fco2n91.jpg'
+      buildGameHostUrl('frogproxy', '/play/stockholm/nowggfun'),
+      '/7f5m14/play/stockholm/nowggfun'
+    );
+    assert.equal(buildGameHostUrl('frogproxy', '//evil.example/'), '/7f5m14/play/default/nowggfun');
+    assert.equal(buildThumbUrl({ source: 'basket', path: '/images/a.png' }), '/api/thumb/basket/images/a.png');
+    const igdbUrl = 'https://images.igdb.com/igdb/image/upload/t_cover_big/co2n91.jpg';
+    assert.equal(
+      buildThumbUrl({ source: 'playtab', path: igdbUrl }),
+      `/api/thumb/playtab-ext/p/${encodeProxyTargetPath(igdbUrl)}`
     );
     assert.equal(buildThumbUrl({ source: 'playtab', path: 'http://insecure.example/a.png' }), null);
     assert.equal(buildThumbUrl(null), null);

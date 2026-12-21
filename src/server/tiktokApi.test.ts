@@ -17,6 +17,7 @@ import {
   sanitizeTikTokHandle,
   sniffStreamCodecFromBytes,
 } from './tiktokApi.ts';
+import { encodeProxyTargetPath } from '../utils/proxyPathCodec.ts';
 
 describe('TikTok API helpers & validators', () => {
   it('validates numeric TikTok video IDs', () => {
@@ -93,11 +94,11 @@ describe('TikTok API helpers & validators', () => {
 
   it('builds proxy URLs for valid CDN URLs and rejects invalid ones', () => {
     const mp4 = 'https://v45.tiktokcdn-us.com/test/clip.mp4';
-    assert.equal(buildTikTokMediaProxyUrl(mp4), `/api/tiktok/media?u=${encodeURIComponent(mp4)}`);
+    assert.equal(buildTikTokMediaProxyUrl(mp4), `/api/tiktok/media/p/${encodeProxyTargetPath(mp4)}`);
     assert.equal(buildTikTokMediaProxyUrl('https://evil.example.com/clip.mp4'), '');
 
     const img = 'https://p19-common-sign.tiktokcdn-us.com/cover.webp';
-    assert.equal(buildTikTokImageProxyUrl(img), `/api/tiktok/img?u=${encodeURIComponent(img)}`);
+    assert.equal(buildTikTokImageProxyUrl(img), `/api/tiktok/img/p/${encodeProxyTargetPath(img)}`);
     assert.equal(buildTikTokImageProxyUrl('http://127.0.0.1/a.png'), '');
   });
 
@@ -146,8 +147,8 @@ describe('TikTok API helpers & validators', () => {
     assert.equal(item.author.uniqueId, 'pro_player');
     assert.equal(item.author.verified, true);
     assert.equal(item.canonicalUrl, 'https://www.tiktok.com/@pro_player/video/7412345678901234567');
-    assert.ok(item.playUrl.startsWith('/api/tiktok/media?u='));
-    assert.ok(item.cover.startsWith('/api/tiktok/img?u='));
+    assert.ok(item.playUrl.startsWith('/api/tiktok/media/p/'));
+    assert.ok(item.cover.startsWith('/api/tiktok/img/p/'));
     assert.equal(item.music?.original, true);
   });
 
@@ -171,7 +172,7 @@ describe('TikTok API helpers & validators', () => {
     assert.equal(comment.likesLabel, '2.3K');
     assert.equal(comment.replyCount, 14);
     assert.equal(comment.user.uniqueId, 'viewer_one');
-    assert.ok(comment.user.avatar.startsWith('/api/tiktok/img?u='));
+    assert.ok(comment.user.avatar.startsWith('/api/tiktok/img/p/'));
   });
 
   it('detects photo slideshow posts and marks codec as audio', () => {

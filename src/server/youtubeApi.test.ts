@@ -8,6 +8,7 @@ import {
   parseCommentsResponse,
   toYouTubeImgProxyUrl,
 } from './youtubeApi.ts';
+import { encodeProxyTargetPath } from '../utils/proxyPathCodec.ts';
 
 describe('YouTube API helpers & InnerTube parsers', () => {
   it('strictly validates YouTube image hosts and blocks non-YouTube URLs', () => {
@@ -20,17 +21,13 @@ describe('YouTube API helpers & InnerTube parsers', () => {
   });
 
   it('builds safe proxied image URLs with video fallback', () => {
-    const proxied = toYouTubeImgProxyUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg');
-    assert.equal(
-      proxied,
-      '/api/youtube/img?url=https%3A%2F%2Fi.ytimg.com%2Fvi%2FdQw4w9WgXcQ%2Fmqdefault.jpg'
-    );
+    const mqUrl = 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg';
+    const proxied = toYouTubeImgProxyUrl(mqUrl);
+    assert.equal(proxied, `/api/youtube/img/p/${encodeProxyTargetPath(mqUrl)}`);
 
+    const hqUrl = 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg';
     const fallback = toYouTubeImgProxyUrl('https://evil.example.com/bad.jpg', 'dQw4w9WgXcQ');
-    assert.equal(
-      fallback,
-      '/api/youtube/img?url=https%3A%2F%2Fi.ytimg.com%2Fvi%2FdQw4w9WgXcQ%2Fhqdefault.jpg'
-    );
+    assert.equal(fallback, `/api/youtube/img/p/${encodeProxyTargetPath(hqUrl)}`);
   });
 
   it('validates YouTube video IDs and channel IDs', () => {

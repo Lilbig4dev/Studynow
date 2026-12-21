@@ -1,3 +1,5 @@
+import { encodeProxyTargetPath } from '../utils/proxyPathCodec.ts';
+
 const YOUTUBE_CLIENT = {
   clientName: 'WEB',
   clientVersion: '2.20250101.00.00',
@@ -144,9 +146,9 @@ export function normalizeYouTubeImageUrl(rawUrl?: string | null): string | null 
 
 export function toYouTubeImgProxyUrl(rawUrl?: string | null, fallbackVideoId?: string): string {
   const clean = normalizeYouTubeImageUrl(rawUrl);
-  if (clean) return `/api/youtube/img?url=${encodeURIComponent(clean)}`;
+  if (clean) return `/api/youtube/img/p/${encodeProxyTargetPath(clean)}`;
   if (fallbackVideoId && /^[a-zA-Z0-9_-]{6,20}$/.test(fallbackVideoId)) {
-    return `/api/youtube/img?url=${encodeURIComponent(`https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`)}`;
+    return `/api/youtube/img/p/${encodeProxyTargetPath(`https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`)}`;
   }
   return '';
 }

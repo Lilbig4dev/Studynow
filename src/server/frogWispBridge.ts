@@ -141,17 +141,51 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export function isAllowedSameOriginUpgrade(req: http.IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || origin.length === 0) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const candidates = new Set<string>();
+    const addCsv = (val: unknown) => {
+      if (typeof val !== 'string') return;
+      for (const part of val.split(',')) {
+        const cleaned = part.trim().toLowerCase();
+        if (cleaned) candidates.add(cleaned);
+      }
+    };
+    addCsv(req.headers['x-forwarded-host']);
+    addCsv(req.headers.host);
+    const forwarded = req.headers.forwarded;
+    if (typeof forwarded === 'string') {
+      const m = forwarded.match(/host="?([^";,\s]+)"?/i);
+      if (m && m[1]) candidates.add(m[1].toLowerCase());
+    }
+    if (candidates.has(originHost)) return true;
+    // Allow reverse-proxy/CDN setups (e.g., Bunny.net) that rewrite Host when the browser proves same-origin
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite === 'same-origin') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; label: string; url: string }): string {
   const effectiveTargetUrl =
     target.id === 'nowggfun' && server.directFunUrl ? server.directFunUrl : target.url;
+  const fallbackTargetUrl = target.url;
   const serverList = Object.values(FROG_WISP_SERVERS).map((s) => ({ id: s.id, label: s.label }));
   const targetList = Object.values(FROG_TARGETS).map((t) => ({ id: t.id, label: t.label, url: t.url }));
 
   const configJson = JSON.stringify({
     serverId: server.id,
     serverLabel: server.label,
+    relayPath: server.relayPath,
+    directRelayOrigin: FROG_WS_ORIGIN,
     targetId: target.id,
     targetUrl: effectiveTargetUrl,
+    fallbackTargetUrl,
     servers: serverList,
     targets: targetList,
   }).replace(/</g, '\\u003c');
@@ -333,7 +367,7 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
       populateSelect(document.getElementById("loader-target"), CFG.targets, CFG.targetId);
 
       function navigateConfig(serverId, targetId) {
-        var next = "/7f5m14/play?server=" + encodeURIComponent(serverId) + "&target=" + encodeURIComponent(targetId);
+        var next = "/7f5m14/play/" + encodeURIComponent(serverId) + "/" + encodeURIComponent(targetId);
         window.location.replace(next);
       }
 
@@ -412,6 +446,38 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
         focusGameFrame();
       }
 
+      function probeWs(url, timeoutMs) {
+        return new Promise(function (resolve) {
+          var done = false;
+          var ws = null;
+          function finish(ok) {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { if (ws) ws.close(); } catch (e) {}
+            resolve(ok);
+          }
+          var timer = setTimeout(function () { finish(false); }, timeoutMs || 2500);
+          try {
+            ws = new WebSocket(url);
+            ws.onopen = function () { finish(true); };
+            ws.onerror = function () { finish(false); };
+            ws.onclose = function () { finish(false); };
+          } catch (e) {
+            finish(false);
+          }
+        });
+      }
+
+      async function pickWorkingRelayUrl() {
+        var wsProto = location.protocol === "https:" ? "wss" : "ws";
+        var sameOriginUrl = wsProto + "://" + location.host + "/api/wisp/" + CFG.serverId + "/";
+        var directUrl = CFG.directRelayOrigin + CFG.relayPath;
+        var ok = await probeWs(sameOriginUrl, 2500);
+        if (ok) return sameOriginUrl;
+        return directUrl;
+      }
+
       (async function boot() {
         try {
           await loadScript(LUMENJET_JS);
@@ -421,8 +487,7 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
           var reg = await registerSw();
           var fluxMod = await import(FLUX_MJS);
           var FluxClient = fluxMod.default;
-          var wsProto = location.protocol === "https:" ? "wss" : "ws";
-          var relayUrl = wsProto + "://" + location.host + "/api/wisp/" + CFG.serverId + "/";
+          var relayUrl = await pickWorkingRelayUrl();
 
           var conductor = new globalThis.$lumenjetConductor.Conductor({
             serviceworker: navigator.serviceWorker.controller || reg.active,
@@ -471,24 +536,43 @@ function renderRunnerHtml(server: FrogServerConfig, target: { id: FrogTargetId; 
             }
           }, 9000);
 
+          var retriedFallback = false;
           var healthTimer = setInterval(function () {
             try {
               var doc = frameEl.contentDocument;
               if (!doc || !doc.body) return;
-              var txt = doc.body.innerText || "";
-              if (
+              var txt = (doc.body.innerText || "").replace(/\s+/g, " ").trim();
+              var isConnectErr =
+                txt.indexOf("couldn't get file from target") !== -1 ||
+                txt.indexOf("proxy refused CONNECT") !== -1 ||
+                txt.indexOf("Internal Service Worker Error:") !== -1;
+              var isSessionErr =
                 txt.indexOf("An unexpected error has occurred") !== -1 ||
-                txt.indexOf("No sweat, try out these top-performing games instead") !== -1 ||
-                txt.indexOf("Internal Service Worker Error:") !== -1 ||
-                txt.indexOf("couldn't get file from target") !== -1
-              ) {
+                txt.indexOf("No sweat, try out these top-performing games instead") !== -1;
+
+              if (isConnectErr && !retriedFallback && CFG.fallbackTargetUrl && CFG.fallbackTargetUrl !== CFG.targetUrl) {
+                retriedFallback = true;
+                settled = false;
+                loader.style.display = "flex";
+                loader.classList.remove("hidden");
+                errorBox.style.display = "none";
+                statusTitle.textContent = "Retrying " + CFG.serverLabel + "...";
+                statusSub.textContent = "Direct node refused connection; falling back to " + CFG.targetId + "...";
+                frame.go(CFG.fallbackTargetUrl);
+                return;
+              }
+
+              if (isConnectErr || isSessionErr) {
                 clearInterval(healthTimer);
+                var snippet = txt.slice(0, 140);
                 showError(
                   "The upstream cloud server (" +
                     CFG.targetId +
                     " via " +
                     CFG.serverLabel +
-                    ") returned a session error right now. Try switching servers above or reconnecting."
+                    ") returned a session error" +
+                    (snippet ? ": " + snippet : ".") +
+                    " Try switching servers above or reconnecting."
                 );
               }
             } catch (e) {}
@@ -547,9 +631,9 @@ export function attachFrogRuntimeRoutes(app: express.Application): void {
     return promise;
   }
 
-  app.get('/7f5m14/play', (req, res) => {
-    const rawServer = req.query.server ?? 'default';
-    const rawTarget = req.query.target ?? 'nowggfun';
+  const sendRunnerHtml = (req: express.Request, res: express.Response) => {
+    const rawServer = req.params.server ?? req.query.server ?? 'default';
+    const rawTarget = req.params.target ?? req.query.target ?? 'nowggfun';
     const server = resolveFrogServer(rawServer);
     const target = resolveFrogTarget(rawTarget);
     if (!server || !target) {
@@ -557,10 +641,17 @@ export function attachFrogRuntimeRoutes(app: express.Application): void {
       return;
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Surrogate-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.send(renderRunnerHtml(server, target));
-  });
+  };
+
+  app.get('/7f5m14/play', sendRunnerHtml);
+  app.get('/7f5m14/play/:server', sendRunnerHtml);
+  app.get('/7f5m14/play/:server/:target', sendRunnerHtml);
 
   const handleRuntimeAsset = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const spec = getFrogRuntimeAssetSpec(req.path);
@@ -571,7 +662,7 @@ export function attachFrogRuntimeRoutes(app: express.Application): void {
     try {
       const asset = await loadRuntimeAsset(req.path, spec);
       res.setHeader('Content-Type', asset.contentType);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', asset.swAllowedScope ? 'no-cache, must-revalidate' : 'public, max-age=3600');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       if (asset.swAllowedScope) {
         res.setHeader('Service-Worker-Allowed', asset.swAllowedScope);
@@ -607,24 +698,10 @@ export function attachFrogWispBridge(httpServer: http.Server): { close: () => vo
       return;
     }
 
-    const origin = req.headers.origin;
-    if (typeof origin === 'string' && origin.length > 0) {
-      try {
-        const originHost = new URL(origin).host.toLowerCase();
-        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-          .split(',')[0]
-          .trim()
-          .toLowerCase();
-        if (!reqHost || originHost !== reqHost) {
-          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-      } catch {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-        socket.destroy();
-        return;
-      }
+    if (!isAllowedSameOriginUpgrade(req)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
     }
 
     wss.handleUpgrade(req, socket, head, (clientWs) => {

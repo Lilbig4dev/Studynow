@@ -1,4 +1,5 @@
 import { parseVideoLink } from '../utils/videoLinkParser.ts';
+import { encodeProxyTargetPath } from '../utils/proxyPathCodec.ts';
 
 const TIKWM_BASE = 'https://www.tikwm.com/api';
 const TIKTOK_UA =
@@ -333,7 +334,7 @@ export function buildTikTokMediaProxyUrl(rawUrl?: string | null): string {
   const trimmed = rawUrl.trim();
   const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
   if (!isAllowedTikTokMediaUrl(normalized)) return '';
-  return `/api/tiktok/media?u=${encodeURIComponent(normalized)}`;
+  return `/api/tiktok/media/p/${encodeProxyTargetPath(normalized)}`;
 }
 
 export function buildTikTokImageProxyUrl(rawUrl?: string | null): string {
@@ -341,7 +342,7 @@ export function buildTikTokImageProxyUrl(rawUrl?: string | null): string {
   const trimmed = rawUrl.trim();
   const normalized = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
   if (!isAllowedTikTokImageUrl(normalized)) return '';
-  return `/api/tiktok/img?u=${encodeURIComponent(normalized)}`;
+  return `/api/tiktok/img/p/${encodeProxyTargetPath(normalized)}`;
 }
 
 function toSafeInt(v: unknown): number {

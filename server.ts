@@ -48,6 +48,7 @@ import {
   isImmutableBinaryAssetPath,
   parseByteRange,
 } from './src/server/rangeUtils.ts';
+import { decodeProxyTargetPath } from './src/utils/proxyPathCodec.ts';
 import { isAllowedVideoUrl, parseVideoLink } from './src/utils/videoLinkParser.ts';
 import {
   fetchYouTubeChannel,
@@ -783,6 +784,7 @@ async function startServer() {
       }
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('CDN-Cache-Control', 'no-store');
       res.sendFile(filePath);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load catalog data';
@@ -1399,18 +1401,33 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 2. GAME COVER THUMBNAILS: /api/thumb/playtab-ext & /api/thumb/:source/*
   // ---------------------------------------------------------------------------
-  app.get('/api/thumb/playtab-ext', async (req, res) => {
-    const rawUrl = String(req.query.u || '').trim();
+  // Bunny.net Pull Zones ignore query strings by default; helper prevents shared CDN collisions
+  // on legacy ?u= / ?url= endpoints and dynamic query-string JSON APIs.
+  const setNoCdnCacheHeaders = (res: express.Response) => {
+    res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+    res.setHeader('CDN-Cache-Control', 'no-store');
+    res.setHeader('Surrogate-Control', 'no-store');
+  };
+
+  const handlePlayTabThumb = async (rawUrl: string, isPathKeyed: boolean, res: express.Response) => {
     if (!isAllowedPlayTabThumbUrl(rawUrl)) {
       res.status(400).end();
       return;
     }
 
     const cacheKey = `ptthumb:${rawUrl}`;
+    const setCacheHeader = () => {
+      if (isPathKeyed) {
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+      } else {
+        setNoCdnCacheHeaders(res);
+      }
+    };
+
     const cached = getCachedImage(cacheKey);
     if (cached) {
       res.setHeader('Content-Type', cached.contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      setCacheHeader();
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(cached.buf);
       return;
@@ -1442,12 +1459,27 @@ async function startServer() {
       const buf = Buffer.from(await upstream.arrayBuffer());
       setCachedImage(cacheKey, buf, contentType);
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      setCacheHeader();
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.send(buf);
     } catch {
       res.status(502).end();
     }
+  };
+
+  app.get('/api/thumb/playtab-ext/p/*', async (req, res) => {
+    const encoded = req.originalUrl.slice('/api/thumb/playtab-ext/p/'.length);
+    const decoded = decodeProxyTargetPath(encoded);
+    if (!decoded) {
+      res.status(400).end();
+      return;
+    }
+    await handlePlayTabThumb(decoded, true, res);
+  });
+
+  app.get('/api/thumb/playtab-ext', async (req, res) => {
+    const rawUrl = String(req.query.u || '').trim();
+    await handlePlayTabThumb(rawUrl, false, res);
   });
 
   app.get('/api/thumb/:source/*', async (req, res) => {
@@ -2095,7 +2127,7 @@ async function startServer() {
         }
       }
 
-      res.setHeader('Cache-Control', 'public, max-age=300');
+      setNoCdnCacheHeaders(res);
       res.json({
         ...parsed,
         title,
@@ -2137,7 +2169,7 @@ async function startServer() {
     const continuation = typeof req.query.continuation === 'string' ? req.query.continuation.trim().slice(0, 2048) : '';
     try {
       const data = await fetchYouTubeFeed(category, continuation || undefined);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load YouTube feed right now.' });
@@ -2155,7 +2187,7 @@ async function startServer() {
     }
     try {
       const data = await fetchYouTubeSearch(q, filter, continuation || undefined);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'YouTube search failed. Please try again.' });
@@ -2170,7 +2202,7 @@ async function startServer() {
     }
     try {
       const suggestions = await fetchYouTubeSuggestions(q);
-      res.setHeader('Cache-Control', 'public, max-age=120');
+      setNoCdnCacheHeaders(res);
       res.json({ suggestions });
     } catch {
       res.json({ suggestions: [] });
@@ -2185,7 +2217,7 @@ async function startServer() {
     }
     try {
       const data = await fetchYouTubeWatch(v);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load video details from YouTube.' });
@@ -2200,7 +2232,7 @@ async function startServer() {
     }
     try {
       const data = await fetchYouTubeComments(token);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load comments.' });
@@ -2217,7 +2249,7 @@ async function startServer() {
     }
     try {
       const data = await fetchYouTubeChannel(id, continuation || undefined);
-      res.setHeader('Cache-Control', 'public, max-age=90');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load YouTube channel.' });
@@ -2241,19 +2273,26 @@ async function startServer() {
     }
     try {
       const videos = await fetchYouTubeSubscriptions(ids);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json({ videos });
     } catch {
       res.status(502).json({ error: 'Could not load subscriptions feed.' });
     }
   });
 
-  app.get('/api/youtube/img', async (req, res) => {
-    const rawUrl = String(req.query.url || '').trim();
+  const handleYouTubeImg = async (rawUrl: string, isPathKeyed: boolean, res: express.Response) => {
+    const setCache = (maxAgeSec: number) => {
+      if (isPathKeyed) {
+        res.setHeader('Cache-Control', `public, max-age=${maxAgeSec}`);
+      } else {
+        setNoCdnCacheHeaders(res);
+      }
+    };
+
     if (!rawUrl || !isAllowedYouTubeImageUrl(rawUrl)) {
       res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      setCache(3600);
       res.send(FALLBACK_YT_SVG);
       return;
     }
@@ -2264,7 +2303,7 @@ async function startServer() {
     if (cached) {
       res.setHeader('Content-Type', cached.contentType);
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      setCache(86400);
       res.send(cached.buf);
       return;
     }
@@ -2282,7 +2321,7 @@ async function startServer() {
           setCachedImage(cacheKey, buf, ct);
           res.setHeader('Content-Type', ct);
           res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-          res.setHeader('Cache-Control', 'public, max-age=86400');
+          setCache(86400);
           res.send(buf);
           return;
         }
@@ -2293,8 +2332,19 @@ async function startServer() {
 
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Cache-Control', 'public, max-age=1800');
+    setCache(1800);
     res.send(FALLBACK_YT_SVG);
+  };
+
+  app.get('/api/youtube/img/p/*', async (req, res) => {
+    const encoded = req.originalUrl.slice('/api/youtube/img/p/'.length);
+    const decoded = decodeProxyTargetPath(encoded);
+    await handleYouTubeImg(decoded || '', true, res);
+  });
+
+  app.get('/api/youtube/img', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    await handleYouTubeImg(rawUrl, false, res);
   });
 
   // ---------------------------------------------------------------------------
@@ -2348,7 +2398,7 @@ async function startServer() {
     const region = typeof req.query.region === 'string' ? req.query.region.trim().slice(0, 2) : 'US';
     try {
       const data = await fetchTikTokFeed(category, cursor, region);
-      res.setHeader('Cache-Control', 'public, max-age=45');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load TikTok feed right now.' });
@@ -2364,7 +2414,7 @@ async function startServer() {
     }
     try {
       const data = await fetchTikTokSearch(q, cursor);
-      res.setHeader('Cache-Control', 'public, max-age=45');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'TikTok search failed. Try a #hashtag or paste a TikTok link.' });
@@ -2381,7 +2431,7 @@ async function startServer() {
     }
     try {
       const video = await fetchTikTokVideo(target);
-      res.setHeader('Cache-Control', 'public, max-age=60');
+      setNoCdnCacheHeaders(res);
       res.json({ video });
     } catch {
       res.status(502).json({ error: 'Could not load that TikTok video.' });
@@ -2399,7 +2449,7 @@ async function startServer() {
     }
     try {
       const data = await fetchTikTokComments(target, cursor);
-      res.setHeader('Cache-Control', 'public, max-age=45');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch {
       res.status(502).json({ error: 'Could not load comments right now.' });
@@ -2415,7 +2465,7 @@ async function startServer() {
     }
     try {
       const data = await fetchTikTokCreatorProfile(handle);
-      res.setHeader('Cache-Control', 'public, max-age=180');
+      setNoCdnCacheHeaders(res);
       res.json(data);
     } catch (err) {
       res.status(502).json({
@@ -2424,8 +2474,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/tiktok/media', async (req, res) => {
-    const rawUrl = typeof req.query.u === 'string' ? req.query.u.trim() : '';
+  const handleTikTokMedia = async (rawUrl: string, isPathKeyed: boolean, req: express.Request, res: express.Response) => {
     if (!rawUrl || !isAllowedTikTokMediaUrl(rawUrl)) {
       res.status(400).json({ error: 'Invalid media URL.' });
       return;
@@ -2479,7 +2528,11 @@ async function startServer() {
       res.setHeader('Content-Type', safeCt);
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=900');
+      if (isPathKeyed) {
+        res.setHeader('Cache-Control', 'public, max-age=900');
+      } else {
+        setNoCdnCacheHeaders(res);
+      }
 
       if (contentLength && /^\d+$/.test(contentLength)) {
         res.setHeader('Content-Length', contentLength);
@@ -2532,14 +2585,32 @@ async function startServer() {
         res.end();
       }
     }
+  };
+
+  app.get('/api/tiktok/media/p/*', async (req, res) => {
+    const encoded = req.originalUrl.slice('/api/tiktok/media/p/'.length);
+    const decoded = decodeProxyTargetPath(encoded);
+    await handleTikTokMedia(decoded || '', true, req, res);
   });
 
-  app.get('/api/tiktok/img', async (req, res) => {
+  app.get('/api/tiktok/media', async (req, res) => {
     const rawUrl = typeof req.query.u === 'string' ? req.query.u.trim() : '';
+    await handleTikTokMedia(rawUrl, false, req, res);
+  });
+
+  const handleTikTokImg = async (rawUrl: string, isPathKeyed: boolean, res: express.Response) => {
+    const setCache = (maxAgeSec: number) => {
+      if (isPathKeyed) {
+        res.setHeader('Cache-Control', `public, max-age=${maxAgeSec}`);
+      } else {
+        setNoCdnCacheHeaders(res);
+      }
+    };
+
     if (!rawUrl || !isAllowedTikTokImageUrl(rawUrl)) {
       res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      setCache(3600);
       res.send(FALLBACK_TT_SVG);
       return;
     }
@@ -2549,7 +2620,7 @@ async function startServer() {
     if (cached) {
       res.setHeader('Content-Type', cached.contentType);
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
+      setCache(86400);
       res.send(cached.buf);
       return;
     }
@@ -2569,7 +2640,7 @@ async function startServer() {
           setCachedImage(cacheKey, buf, ct);
           res.setHeader('Content-Type', ct);
           res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-          res.setHeader('Cache-Control', 'public, max-age=86400');
+          setCache(86400);
           res.send(buf);
           return;
         }
@@ -2580,8 +2651,19 @@ async function startServer() {
 
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-    res.setHeader('Cache-Control', 'public, max-age=1800');
+    setCache(1800);
     res.send(FALLBACK_TT_SVG);
+  };
+
+  app.get('/api/tiktok/img/p/*', async (req, res) => {
+    const encoded = req.originalUrl.slice('/api/tiktok/img/p/'.length);
+    const decoded = decodeProxyTargetPath(encoded);
+    await handleTikTokImg(decoded || '', true, res);
+  });
+
+  app.get('/api/tiktok/img', async (req, res) => {
+    const rawUrl = typeof req.query.u === 'string' ? req.query.u.trim() : '';
+    await handleTikTokImg(rawUrl, false, res);
   });
 
 
@@ -2607,6 +2689,8 @@ async function startServer() {
     app.get('*', (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('CDN-Cache-Control', 'no-store');
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Build output not found');

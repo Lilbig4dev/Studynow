@@ -1,4 +1,5 @@
 import type { GameSourceId } from './htmlRewriter';
+import { encodeProxyTargetPath } from './proxyPathCodec.ts';
 
 export type SourceKey = GameSourceId;
 
@@ -91,10 +92,19 @@ export const SOURCE_FILTERS: { id: 'all' | SourceKey; label: string }[] = [
 export function buildGameHostUrl(source: SourceKey, rawPath: string): string {
   const clean = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
   if (source === 'frogproxy') {
-    if (/^\/play\?server=[a-z]+(?:&target=(?:nowggfun|nowgg))?$/.test(clean)) {
-      return `/7f5m14${clean}`;
+    const queryMatch = clean.match(/^\/play\?server=([a-z]+)(?:&target=(nowggfun|nowgg))?$/);
+    if (queryMatch) {
+      const server = queryMatch[1];
+      const target = queryMatch[2] || 'nowggfun';
+      return `/7f5m14/play/${server}/${target}`;
     }
-    return '/7f5m14/play?server=default';
+    const pathMatch = clean.match(/^\/play\/([a-z]+)(?:\/(nowggfun|nowgg))?$/);
+    if (pathMatch) {
+      const server = pathMatch[1];
+      const target = pathMatch[2] || 'nowggfun';
+      return `/7f5m14/play/${server}/${target}`;
+    }
+    return '/7f5m14/play/default/nowggfun';
   }
   return `/host/${source}${clean}`;
 }
@@ -110,7 +120,7 @@ export function shouldAutoShowControls(source: SourceKey | string): boolean {
 export function buildThumbUrl(thumb: CatalogThumb | null): string | null {
   if (!thumb || !thumb.path) return null;
   if (/^https:\/\//i.test(thumb.path)) {
-    return `/api/thumb/playtab-ext?u=${encodeURIComponent(thumb.path)}`;
+    return `/api/thumb/playtab-ext/p/${encodeProxyTargetPath(thumb.path)}`;
   }
   if (/^http:\/\//i.test(thumb.path)) return null;
   if (thumb.path.startsWith('/assets/')) {

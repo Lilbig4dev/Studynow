@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { encodeProxyTargetPath } from '../utils/proxyPathCodec';
 import {
   Search,
   X,
@@ -185,7 +186,7 @@ function writeStoredList<T>(key: string, items: T[]) {
 }
 
 function fallbackThumbForVideo(videoId: string): string {
-  return `/api/youtube/img?url=${encodeURIComponent(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`)}`;
+  return `/api/youtube/img/p/${encodeProxyTargetPath(`https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`)}`;
 }
 
 function parseTimestampSeconds(stamp: string): number {
