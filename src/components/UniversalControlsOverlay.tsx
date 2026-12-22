@@ -273,6 +273,12 @@ export const UniversalControlsOverlay: React.FC<UniversalControlsOverlayProps> =
     setFireMode(defaultFireMode);
   }, [defaultFireMode]);
 
+  useEffect(() => {
+    if (isFullscreen) {
+      setSettingsOpen(false);
+    }
+  }, [isFullscreen]);
+
   // Visual knob refs for instant 120Hz GPU transform updates (zero React re-renders during drag)
   const stickKnobRef = useRef<HTMLDivElement | null>(null);
   const stickBaseRef = useRef<HTMLDivElement | null>(null);
@@ -974,32 +980,13 @@ export const UniversalControlsOverlay: React.FC<UniversalControlsOverlayProps> =
 
   return (
     <>
-      {/* Sleek floating Controls pill button next to the fullscreen X exit button */}
-      {isFullscreen && showFullscreenTrigger && (
-        <button
-          type="button"
-          onClick={onTogglePanel}
-          title={showPanel ? 'Hide touch & Bluetooth controls' : 'Show touch & Bluetooth controls'}
-          aria-label="Toggle universal game controls"
-          className={`fixed top-[max(0.75rem,env(safe-area-inset-top))] right-[calc(max(0.75rem,env(safe-area-inset-right))+3.35rem)] z-[9998] pointer-events-auto h-11 px-3 rounded-full border backdrop-blur-md shadow-2xl flex items-center gap-1.5 text-xs font-bold transition-colors ${
-            showPanel
-              ? 'bg-indigo-600/90 border-indigo-400/60 text-white'
-              : 'bg-black/80 hover:bg-black border-white/35 text-slate-100'
-          }`}
-        >
-          <Gamepad2 className="w-4 h-4" />
-          {connectedPadName && (
-            <span
-              title={`${connectedPadName} connected`}
-              className="w-2 h-2 rounded-full bg-emerald-400 shrink-0"
-            />
-          )}
-        </button>
-      )}
+      {/* In fullscreen, floating controller button is hidden per user request: only the X exit button appears */}
 
       {showPanel && (
         <div
-          className="absolute inset-0 z-20 pointer-events-none select-none flex flex-col justify-between p-3 sm:p-4"
+          className={`absolute inset-0 z-20 pointer-events-none select-none flex flex-col p-3 sm:p-4 ${
+            isFullscreen ? 'justify-end' : 'justify-between'
+          }`}
           style={{ touchAction: 'none' }}
         >
           {/* Full-screen Swipe-to-Turn / Mouse Trackpad background layer (touch-only by default so desktop clicks hit the game cleanly) */}
@@ -1018,8 +1005,9 @@ export const UniversalControlsOverlay: React.FC<UniversalControlsOverlayProps> =
             />
           )}
 
-          {/* Top Compact Controls Bar */}
-          <div className="relative z-10 flex flex-wrap items-center gap-1.5 pointer-events-auto max-w-[calc(100%-6.5rem)]">
+          {/* Top Compact Controls Bar - hidden in fullscreen per user instruction: only clean mobile controls appear */}
+          {!isFullscreen && (
+            <div className="relative z-10 flex flex-wrap items-center gap-1.5 pointer-events-auto max-w-[calc(100%-6.5rem)]">
             <button
               type="button"
               onClick={() => setSettingsOpen((v) => !v)}
@@ -1194,6 +1182,7 @@ export const UniversalControlsOverlay: React.FC<UniversalControlsOverlayProps> =
               </div>
             )}
           </div>
+        )}
 
           {/* Bottom Interactive Controls Layer */}
           <div className="relative z-10 flex items-end justify-between gap-2 sm:gap-4 pb-[max(0.25rem,env(safe-area-inset-bottom))]">
