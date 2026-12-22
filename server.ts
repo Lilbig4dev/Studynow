@@ -22,6 +22,10 @@ import {
   isIsolatedHostSource,
   type GameSourceId,
 } from './src/utils/htmlRewriter.ts';
+import {
+  isLethalApeGame,
+  injectLethalApeOwnerPanel,
+} from './src/utils/lethalApeOwnerEngine.ts';
 import { attachDevscordWebSocketServer } from './src/server/devscordWsServer.ts';
 import { AuthStore, type AuthUser } from './src/server/authStore.ts';
 import { attachPresenceWebSocketServer } from './src/server/presenceWsServer.ts';
@@ -1256,7 +1260,13 @@ async function startServer() {
             );
         }
 
-        const rewritten = rewriteGameHtml(html, target.source);
+        let rewritten = rewriteGameHtml(html, target.source);
+        if (isLethalApeGame(target.source, target.cleanPath, html)) {
+          const isPlayTabWrapper =
+            (target.source === 'playtab-play' || target.source === 'playtab') &&
+            /bigpicture/i.test(target.cleanPath);
+          rewritten = injectLethalApeOwnerPanel(rewritten, isPlayTabWrapper);
+        }
         if (target.source === 'doszone') {
           setCachedDosZonePage(target.cleanPath, { html: rewritten });
         }

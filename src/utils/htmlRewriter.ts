@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isLethalApeGame, injectLethalApeOwnerPanel } from './lethalApeOwnerEngine.ts';
 
 export type GameSourceId =
   | 'basket'
@@ -1211,6 +1212,13 @@ html, body { margin: 0 !important; padding: 0 !important; width: 100% !important
     out = out.replace(/<html\b[^>]*>/i, (match) => `${match}<head>${headInject}</head>`);
   } else {
     out = `${headInject}${out}`;
+  }
+
+  if (isLethalApeGame(source, '', out)) {
+    const isPlayTabWrapper =
+      (source === 'playtab' || source === 'playtab-play') &&
+      /ptCleanAds|zonesURL/i.test(out);
+    out = injectLethalApeOwnerPanel(out, isPlayTabWrapper);
   }
 
   return out;

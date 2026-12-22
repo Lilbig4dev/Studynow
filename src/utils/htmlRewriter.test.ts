@@ -236,4 +236,14 @@ describe('rewriteGameHtml', () => {
     assert.ok(!out.includes('webdriver'));
     assert.ok(!out.includes('localStorage.setItem'));
   });
+
+  it('injects Lethal Ape Owner Panel when rewriting lethal ape game HTML', () => {
+    const lethalMock = `<!doctype html><html><head><title>Lethal Ape</title></head><body><canvas id="unity-canvas"></canvas><script src="Build/lethal.loader.js"></script><script>createUnityInstance(canvas, { productName: "LETHAL APE", companyName: "StellaDev" });</script></body></html>`;
+    const out = rewriteGameHtml(lethalMock, 'truffled');
+    assert.ok(out.includes('data-lethal-ape-owner="1"'));
+    assert.ok(out.includes('👑 OWNER PANEL'));
+    assert.ok(out.includes('[OWNER] LILBIG4DEV'));
+    assert.ok(out.includes('#00e5ff'));
+    assert.ok(out.includes('RPCRefreshPlayerValues'));
+  });
 });

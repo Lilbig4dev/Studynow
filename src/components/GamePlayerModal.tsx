@@ -8,7 +8,9 @@ import {
   ExternalLink,
   Layers,
   Gamepad2,
+  Crown,
 } from 'lucide-react';
+import { LethalApeOwnerModal } from './LethalApeOwnerModal';
 import {
   buildGameHostUrl,
   isCloudStreamSource,
@@ -39,6 +41,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [ownerModalOpen, setOwnerModalOpen] = useState(false);
   const [showControls, setShowControls] = useState<boolean>(() => {
     const initialSource =
       item && preferredSource
@@ -80,8 +83,16 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
     setShowControls(
       nextSource && !shouldAutoShowControls(nextSource.s) ? false : detectTouchDevice()
     );
+    setOwnerModalOpen(false);
     nativeFsActiveRef.current = false;
   }, [item, preferredSource]);
+
+  const isLethalApe = Boolean(
+    item &&
+      (item.id === 'lethal-ape' ||
+        item.id === 'lethal-ape-webport' ||
+        /lethal\s*ape/i.test(item.title))
+  );
 
   // Lock background page scrolling while game modal is open
   useEffect(() => {
@@ -92,6 +103,18 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
       document.body.style.overflow = prevOverflow;
     };
   }, [item]);
+
+  // Notify game iframe of fullscreen state so in-frame badges stay hidden during fullscreen
+  useEffect(() => {
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'studymath:set-fullscreen', active: isFullscreen },
+        window.location.origin
+      );
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  }, [isFullscreen]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -369,6 +392,19 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
               <span className="hidden sm:inline">Controls</span>
             </button>
 
+            {isLethalApe && (
+              <button
+                type="button"
+                onClick={() => setOwnerModalOpen(true)}
+                title="Lethal Ape Owner Panel (Server-Sided Name & Color)"
+                aria-label="Open Lethal Ape Owner Panel"
+                className="h-9 sm:h-8 px-2.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-300 text-xs font-bold flex items-center gap-1.5 transition-all shadow-md shadow-amber-500/20"
+              >
+                <Crown className="w-3.5 h-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Owner</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleToggleFullscreen}
@@ -466,6 +502,14 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
           className="relative z-0 w-full h-full border-0 block bg-black pointer-events-auto"
         />
       </div>
+
+      {isLethalApe && (
+        <LethalApeOwnerModal
+          isOpen={ownerModalOpen}
+          onClose={() => setOwnerModalOpen(false)}
+          iframeRef={iframeRef}
+        />
+      )}
     </div>
   );
 };
