@@ -467,6 +467,42 @@ export class AuthStore {
     }
   }
 
+  issueScopedTicket(purpose: string, userKeyRaw: string, ttlMs = 10 * 60 * 1000): string | null {
+    const cleanPurpose = String(purpose || '').replace(/[^a-z0-9_-]/gi, '');
+    const userKey = normalizeUserKey(userKeyRaw);
+    const user = this.users.get(userKey);
+    if (!cleanPurpose || !user || !user.isOwner) return null;
+    const exp = Date.now() + Math.max(10_000, Math.min(ttlMs, 60 * 60 * 1000));
+    const nonce = crypto.randomBytes(12).toString('base64url');
+    const payload = `${cleanPurpose}.${userKey}.${exp}.${nonce}`;
+    const mac = crypto
+      .createHmac('sha256', this.sessionSecret)
+      .update(payload)
+      .digest('base64url');
+    return `${payload}.${mac}`;
+  }
+
+  verifyScopedTicket(purpose: string, ticket: string | null | undefined): AuthUser | null {
+    if (!ticket || typeof ticket !== 'string') return null;
+    const cleanPurpose = String(purpose || '').replace(/[^a-z0-9_-]/gi, '');
+    if (!cleanPurpose) return null;
+    const parts = ticket.trim().split('.');
+    if (parts.length !== 5) return null;
+    const [ticketPurpose, userKey, expStr, nonce, providedMac] = parts;
+    if (ticketPurpose !== cleanPurpose || !userKey || !nonce) return null;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp <= Date.now()) return null;
+    const payload = `${ticketPurpose}.${userKey}.${expStr}.${nonce}`;
+    const expectedMac = crypto
+      .createHmac('sha256', this.sessionSecret)
+      .update(payload)
+      .digest('base64url');
+    if (!timingSafeEqualString(providedMac, expectedMac)) return null;
+    const user = this.users.get(userKey);
+    if (!user || !user.isOwner) return null;
+    return toPublicUser(user);
+  }
+
   revokeUserSessions(userKey: string): number {
     const key = normalizeUserKey(userKey);
     let count = 0;

@@ -773,7 +773,15 @@ export function buildDosZoneStandaloneHtml(html: string): string | null {
  * - Rewrites root-relative asset URLs (/foo/bar.js) to /host/:source/foo/bar.js
  * - Injects runtime fetch/XHR shim + UGS compatibility guard
  */
-export function rewriteGameHtml(html: string, source: GameSourceId): string {
+export interface RewriteGameHtmlOptions {
+  enableLethalApeOwner?: boolean;
+}
+
+export function rewriteGameHtml(
+  html: string,
+  source: GameSourceId,
+  options?: RewriteGameHtmlOptions
+): string {
   if (source === 'boxedwine64') {
     let bwOut = html;
     // Strip frame-blocking meta tags and coi-serviceworker.js (StudyMath already serves real COOP/COEP headers)
@@ -1214,7 +1222,7 @@ html, body { margin: 0 !important; padding: 0 !important; width: 100% !important
     out = `${headInject}${out}`;
   }
 
-  if (isLethalApeGame(source, '', out)) {
+  if (options?.enableLethalApeOwner === true && isLethalApeGame(source, '', out)) {
     const isPlayTabWrapper =
       (source === 'playtab' || source === 'playtab-play') &&
       /ptCleanAds|zonesURL/i.test(out);

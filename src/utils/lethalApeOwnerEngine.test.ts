@@ -13,6 +13,7 @@ import {
   buildPhotonChangeColourRpcPacket,
   injectLethalApeOwnerPanel,
   getLethalApeOwnerInjectScript,
+  parsePhotonV18RaiseEventPositions,
   OWNER_DEFAULT_YELLOW_NAME,
   OWNER_DEFAULT_BLUE_NAME,
   OWNER_BRIGHT_BLUE_RGB,
@@ -265,6 +266,83 @@ describe('lethalApeOwnerEngine', () => {
       const jsStart = script.indexOf('<script data-lethal-ape-owner="1">') + '<script data-lethal-ape-owner="1">'.length;
       const jsEnd = script.lastIndexOf('</script>');
       assert.doesNotThrow(() => new Function(script.slice(jsStart, jsEnd)));
+    });
+  });
+
+  describe('parsePhotonV18RaiseEventPositions', () => {
+    function encodeFloatVec3(x: number, y: number, z: number): number[] {
+      const buf = new ArrayBuffer(12);
+      const dv = new DataView(buf);
+      dv.setFloat32(0, x, false);
+      dv.setFloat32(4, y, false);
+      dv.setFloat32(8, z, false);
+      return [0xd6, 0x0c, ...Array.from(new Uint8Array(buf))];
+    }
+
+    function encodeCompressedInt(n: number): number[] {
+      const out = [0x09];
+      let zz = ((n << 1) ^ (n >> 31)) >>> 0;
+      while (zz >= 0x80) {
+        out.push((zz & 0x7f) | 0x80);
+        zz >>>= 7;
+      }
+      out.push(zz);
+      return out;
+    }
+
+    it('captures PhotonVR/Player instantiate position (Event 202) and ignores spawned ApeRagdoll Event 202', () => {
+      const playerInst = buildPhotonV18InstantiatePacket('PhotonVR/Player', 6001, 54321, { x: 12.5, y: 2.25, z: -8.75 });
+      const parsedPlayer = parsePhotonV18RaiseEventPositions(playerInst, 6, 6001, {});
+      assert.ok(parsedPlayer);
+      assert.equal(parsedPlayer.eventCode, 202);
+      assert.equal(parsedPlayer.positions.length, 1);
+      assert.equal(parsedPlayer.positions[0].viewId, 6001);
+      assert.ok(Math.abs(parsedPlayer.positions[0].x - 12.5) < 0.001);
+      assert.ok(Math.abs(parsedPlayer.positions[0].y - 2.25) < 0.001);
+      assert.ok(Math.abs(parsedPlayer.positions[0].z - -8.75) < 0.001);
+
+      const ragdollInst = buildPhotonV18InstantiatePacket('ApeRagdoll', 6025, 54321, { x: 12.5, y: 99.0, z: -8.75 });
+      const parsedRagdoll = parsePhotonV18RaiseEventPositions(ragdollInst, 6, 6001, { 6025: true });
+      assert.ok(parsedRagdoll);
+      assert.equal(parsedRagdoll.eventCode, 202);
+      assert.equal(parsedRagdoll.positions.length, 0);
+    });
+
+    it('extracts local player view batches from PUN2 Event 201 and ignores spawned prefabs & out-of-bounds coords', () => {
+      // Build OpRaiseEvent (0xF3 0x02 0xFD), paramCount=2: EventCode=201 (0xC9), Data=Object[](0x17)
+      // Data array: [serverTime(0x09 0x20), null(0x08), [viewId=6002, vec3(10, 4, -6)], [viewId=6025 (spawned), vec3(99, 99, 99)], [viewId=6003, vec3(50000, 0, 0)]]
+      const pkt = Uint8Array.from([
+        0xf3, 0x02, 0xfd, 0x02,
+        0xf4, 0x03, 0xc9,
+        0xf5, 0x17, 0x05,
+        0x09, 0x20,
+        0x08,
+        0x17, 0x02, ...encodeCompressedInt(6002), ...encodeFloatVec3(10, 4, -6),
+        0x17, 0x02, ...encodeCompressedInt(6025), ...encodeFloatVec3(99, 99, 99),
+        0x17, 0x02, ...encodeCompressedInt(6003), ...encodeFloatVec3(50000, 0, 0),
+      ]);
+      const parsed = parsePhotonV18RaiseEventPositions(pkt, 6, 6001, { 6025: true });
+      assert.ok(parsed);
+      assert.equal(parsed.eventCode, 201);
+      assert.equal(parsed.positions.length, 1);
+      assert.equal(parsed.positions[0].viewId, 6002);
+      assert.ok(Math.abs(parsed.positions[0].x - 10) < 0.001);
+      assert.ok(Math.abs(parsed.positions[0].y - 4) < 0.001);
+      assert.ok(Math.abs(parsed.positions[0].z - -6) < 0.001);
+    });
+
+    it('ignores Event 200 RPC packets even if random bytes look like 0xD6 0x0C', () => {
+      const rpc = Uint8Array.from([
+        0xf3, 0x02, 0xfd, 0x02,
+        0xf4, 0x03, 0xc8, // Event 200 RPC
+        0xf5, 0x15, 0x01,
+        0x03, 0x04, 0x13, 0x51, 0x10, // Quaternion custom payload containing accidental 0xD6 0x0C inside bytes
+        0xd6, 0x0c, 0x7f, 0x7f, 0x00, 0x00, 0x7f, 0x7f, 0x00, 0x00, 0x7f, 0x7f, 0x00, 0x00, 0x00, 0x00,
+      ]);
+      const parsed = parsePhotonV18RaiseEventPositions(rpc, 6, 6001, {});
+      assert.ok(parsed);
+      assert.equal(parsed.eventCode, 200);
+      assert.equal(parsed.positions.length, 0);
     });
   });
 });

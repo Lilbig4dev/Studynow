@@ -482,7 +482,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const authStore = new AuthStore();
   const SESSION_COOKIE = 'studymath_session';
-  const devscordWs = attachDevscordWebSocketServer(httpServer);
+  const devscordWs = attachDevscordWebSocketServer(httpServer, undefined, authStore, SESSION_COOKIE);
   const presenceWs = attachPresenceWebSocketServer(httpServer, authStore, SESSION_COOKIE);
   const soundboardStore = new SoundboardStore();
   const soundboardWs = attachSoundboardWebSocketServer(httpServer);
@@ -785,6 +785,22 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/lethal-ape/owner-ticket',
+    noStorePrivate,
+    requireCsrf,
+    requireOwner,
+    (req, res) => {
+      const user = (req as express.Request & { authUser?: AuthUser }).authUser;
+      const ticket = user ? authStore.issueScopedTicket('lethal-ape-owner', user.userKey) : null;
+      if (!ticket) {
+        res.status(403).json({ error: 'Owner access required.' });
+        return;
+      }
+      res.json({ ticket });
+    }
+  );
+
   // Warm/restore catalog files and js-dos v8 engine assets automatically on startup
   void ensureCatalogFiles().catch((err) => {
     console.error('Startup catalog import error:', err);
@@ -962,7 +978,20 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Headers', '*');
 
     const sourceParam = String(req.params.source || '');
-    const rawRest = req.originalUrl.slice(`/host/${sourceParam}`.length) || '/';
+    const rawRestFull = req.originalUrl.slice(`/host/${sourceParam}`.length) || '/';
+    let laoTicket = '';
+    let rawRest = rawRestFull;
+    const qMarkIdx = rawRestFull.indexOf('?');
+    if (qMarkIdx !== -1) {
+      const basePath = rawRestFull.slice(0, qMarkIdx);
+      const sp = new URLSearchParams(rawRestFull.slice(qMarkIdx + 1));
+      laoTicket = sp.get('_lao') || '';
+      if (sp.has('_lao')) {
+        sp.delete('_lao');
+        const cleanedQs = sp.toString();
+        rawRest = cleanedQs ? `${basePath}?${cleanedQs}` : basePath;
+      }
+    }
 
     const target = resolveSafeUpstreamUrl(sourceParam, rawRest);
     if (!target) {
@@ -1088,9 +1117,13 @@ async function startServer() {
             const loc = manualRes.headers.get('location');
             if (!loc) break;
             const resolved = new URL(loc, currentUrl);
+            const withLao = (pathUrl: string): string => {
+              if (!laoTicket) return pathUrl;
+              return `${pathUrl}${pathUrl.includes('?') ? '&' : '?'}_lao=${encodeURIComponent(laoTicket)}`;
+            };
             if (resolved.origin === 'https://play.playtab.fun') {
               clearTimeout(connectTimer);
-              res.redirect(302, `/host/playtab-play${resolved.pathname}${resolved.search}`);
+              res.redirect(302, withLao(`/host/playtab-play${resolved.pathname}${resolved.search}`));
               return;
             }
             if (resolved.origin === 'https://ps2.playtab.fun') {
@@ -1202,7 +1235,10 @@ async function startServer() {
           const inner = extractPlayTabInnerSrc(html);
           if (inner) {
             if (!inner.externalUrl) {
-              res.redirect(302, inner.hostUrl);
+              const nextLoc = laoTicket
+                ? `${inner.hostUrl}${inner.hostUrl.includes('?') ? '&' : '?'}_lao=${encodeURIComponent(laoTicket)}`
+                : inner.hostUrl;
+              res.redirect(302, nextLoc);
               return;
             }
           }
@@ -1260,8 +1296,17 @@ async function startServer() {
             );
         }
 
-        let rewritten = rewriteGameHtml(html, target.source);
-        if (isLethalApeGame(target.source, target.cleanPath, html)) {
+        const isLethalApePage = isLethalApeGame(target.source, target.cleanPath, html);
+        const isLethalApeOwnerAuthed = Boolean(
+          isLethalApePage &&
+            (getAuthedUser(req)?.isOwner ||
+              (laoTicket && authStore.verifyScopedTicket('lethal-ape-owner', laoTicket)))
+        );
+
+        let rewritten = rewriteGameHtml(html, target.source, {
+          enableLethalApeOwner: isLethalApeOwnerAuthed,
+        });
+        if (isLethalApeOwnerAuthed) {
           const isPlayTabWrapper =
             (target.source === 'playtab-play' || target.source === 'playtab') &&
             /bigpicture/i.test(target.cleanPath);
@@ -1272,7 +1317,12 @@ async function startServer() {
         }
         res.status(200);
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Cache-Control', 'public, max-age=300');
+        if (isLethalApePage) {
+          res.setHeader('Cache-Control', 'private, no-store');
+          res.setHeader('Vary', 'Cookie');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=300');
+        }
         if (isIsolatedWasmTool) {
           for (const [k, v] of Object.entries(GAME_FRAME_ISOLATION_HEADERS)) {
             res.setHeader(k, v);
@@ -2286,6 +2336,480 @@ async function startServer() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // 3E. BLUEIFY MUSIC ENDPOINTS (own server YouTube Music + LRCLIB synced lyrics)
+  // ---------------------------------------------------------------------------
+  const blueifyLyricsCache = new Map<string, { at: number; data: unknown }>();
+  const BLUEIFY_HOME_QUERIES = [
+    { section: 'Popular Songs', query: 'top hit songs 2025 official audio' },
+    { section: 'New Releases', query: 'new music releases official audio' },
+    { section: 'Hip-Hop & Rap', query: 'hip hop rap hits official audio' },
+    { section: 'Pop & R&B', query: 'pop rnb hits official audio' },
+    { section: 'Chill & Lo-Fi', query: 'lofi chill beats music' },
+    { section: 'Electronic & Energy', query: 'edm electronic hits official audio' },
+  ];
+
+  function parseTrackArtistTitle(rawTitle: string, channelName: string): { title: string; artist: string } {
+    const cleaned = String(rawTitle || '')
+      .replace(/\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|lyric\s*video|visualizer)|lyrics?|hd|4k|hq|mv|explicit|clean|prod\.?[^\)\]]*)[\)\]]\s*/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const fallbackArtist = String(channelName || 'Unknown Artist')
+      .replace(/\s*-\s*Topic$/i, '')
+      .replace(/VEVO$/i, '')
+      .trim() || 'Unknown Artist';
+    const sep = cleaned.match(/^(.+?)\s+[-–—]\s+(.+)$/);
+    if (sep && sep[1].length < 48 && sep[2].length < 80) {
+      return { artist: sep[1].trim(), title: sep[2].trim() };
+    }
+    return { title: cleaned || rawTitle, artist: fallbackArtist };
+  }
+
+  function parseDurationSeconds(dur: string): number {
+    const parts = String(dur || '').split(':').map((n) => Number(n));
+    if (!parts.length || parts.some((n) => !Number.isFinite(n))) return 0;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return 0;
+  }
+
+  function mapYouTubeToBlueifyTrack(v: {
+    videoId: string;
+    title: string;
+    channelName: string;
+    thumbnail: string;
+    duration: string;
+    isShort?: boolean;
+  }) {
+    const { title, artist } = parseTrackArtistTitle(v.title, v.channelName);
+    return {
+      id: v.videoId,
+      source: 'stream' as const,
+      title,
+      artist,
+      album: '',
+      duration: v.duration || '',
+      durationSec: parseDurationSeconds(v.duration),
+      thumb: v.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`,
+    };
+  }
+
+  function scoreStudioAudio(v: { title: string; channelName: string; duration: string; isLive?: boolean; isShort?: boolean }): number {
+    if (v.isShort || v.isLive) return -1000;
+    const t = String(v.title || '').toLowerCase();
+    const ch = String(v.channelName || '').toLowerCase();
+    let score = 0;
+    // Strongly prefer clean album/Topic audio tracks (no cinematic video intros)
+    if (ch.endsWith('- topic') || ch.includes(' - topic')) score += 60;
+    if (/\bofficial\s+audio\b/.test(t)) score += 45;
+    if (/\baudio\b/.test(t) && !/video/.test(t)) score += 22;
+    if (/\blyric(s|\s*video)?\b/.test(t)) score += 18;
+    if (/\bvisualizer\b/.test(t)) score += 12;
+    // Strongly downrank music videos & alternate cuts that break lyric sync
+    if (/\bofficial\s+(music\s+)?video\b/.test(t)) score -= 45;
+    if (/\bmusic\s+video\b|\bm\/v\b|\bmv\b/.test(t)) score -= 35;
+    if (/\b(live|concert|session|performance|tiny desk|acoustic|remix|slowed|sped\s*up|reverb|nightcore|cover|karaoke|instrumental|reaction|mashup|1\s*hour|10\s*hours|loop)\b/.test(t)) {
+      score -= 60;
+    }
+    const secs = parseDurationSeconds(v.duration);
+    if (secs >= 90 && secs <= 420) score += 10;
+    else if (secs > 600) score -= 40;
+    return score;
+  }
+
+  interface BikesenseTrackRaw {
+    source?: string;
+    id: string;
+    title: string;
+    artist: string;
+    album?: string;
+    duration: number;
+    thumb: string;
+  }
+
+  function formatSec(sec: number): string {
+    if (!Number.isFinite(sec) || sec <= 0) return '0:00';
+    const m = Math.floor(sec / 60);
+    const r = Math.floor(sec % 60);
+    return `${m}:${String(r).padStart(2, '0')}`;
+  }
+
+  function mapBikesenseTrack(t: BikesenseTrackRaw) {
+    return {
+      id: t.id,
+      source: 'stream' as const,
+      title: t.title || 'Unknown Title',
+      artist: t.artist || 'Unknown Artist',
+      album: t.album || '',
+      duration: formatSec(t.duration || 0),
+      durationSec: Number(t.duration || 0),
+      thumb: t.thumb || `https://i.ytimg.com/vi/${encodeURIComponent(t.id)}/hqdefault.jpg`,
+    };
+  }
+
+  let blueifyHomeCache: { at: number; sections: Array<{ section: string; tracks: ReturnType<typeof mapBikesenseTrack>[] }> } | null = null;
+
+  // Bikesense exact audio stream endpoint (/api/sp/audio/:id)
+  app.all('/api/sp/audio/:id', async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.status(405).end();
+      return;
+    }
+    const rawId = String(req.params.id || '').trim();
+    if (!rawId || rawId.length > 120 || !/^[\w-]+$/.test(rawId)) {
+      res.status(400).send('invalid id');
+      return;
+    }
+    const prepare = req.query.prepare === '1' ? '?prepare=1' : '';
+    const upstreamUrl = `https://bikesense.org/api/sp/audio/${encodeURIComponent(rawId)}${prepare}`;
+    const headers: Record<string, string> = {
+      'User-Agent': UA,
+      Referer: 'https://bikesense.org/pages/music.html',
+    };
+    if (req.headers.range) {
+      headers['Range'] = req.headers.range;
+    }
+
+    const controller = new AbortController();
+    const connectTimeout = setTimeout(() => controller.abort(), 25000);
+    const onClientClose = () => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    };
+    res.on('close', onClientClose);
+
+    try {
+      const upRes = await fetch(upstreamUrl, {
+        method: req.method,
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(connectTimeout);
+
+      res.status(upRes.status);
+      const ct = upRes.headers.get('content-type') || 'audio/mp4';
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      const cl = upRes.headers.get('content-length');
+      if (cl) res.setHeader('Content-Length', cl);
+      const cr = upRes.headers.get('content-range');
+      if (cr) res.setHeader('Content-Range', cr);
+
+      if (req.method === 'HEAD' || !upRes.body) {
+        if (upRes.body) {
+          void upRes.body.cancel().catch(() => {});
+        }
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upRes.body as unknown as WebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on('error', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      clearTimeout(connectTimeout);
+      if (!res.headersSent) {
+        res.status(502).send('Audio stream error');
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Bikesense YTM home event-stream endpoint
+  app.get('/api/music/ytm/home', async (req, res) => {
+    const limit = Number(req.query.limit || 12);
+    try {
+      const upstreamUrl = `https://bikesense.org/api/music/ytm/home?limit=${encodeURIComponent(limit)}`;
+      const upRes = await fetch(upstreamUrl, {
+        headers: { 'User-Agent': UA, Referer: 'https://bikesense.org/pages/music.html' },
+        signal: AbortSignal.timeout(15000),
+      });
+      res.status(upRes.status);
+      res.setHeader('Content-Type', upRes.headers.get('content-type') || 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (!upRes.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upRes.body as unknown as WebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Could not fetch music home' });
+      }
+    }
+  });
+
+  // Bikesense YTM search event-stream endpoint
+  app.get('/api/music/ytm/search', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const limit = Number(req.query.limit || 30);
+    if (!q) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.end();
+      return;
+    }
+    try {
+      const upstreamUrl = `https://bikesense.org/api/music/ytm/search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(limit)}`;
+      const upRes = await fetch(upstreamUrl, {
+        headers: { 'User-Agent': UA, Referer: 'https://bikesense.org/pages/music.html' },
+        signal: AbortSignal.timeout(15000),
+      });
+      res.status(upRes.status);
+      res.setHeader('Content-Type', upRes.headers.get('content-type') || 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      if (!upRes.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upRes.body as unknown as WebReadableStream);
+      nodeStream.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Search failed' });
+      }
+    }
+  });
+
+  // Bikesense music.html helper endpoints so its community/playlist checks don't 404
+  app.get('/api/music/playlists', (_req, res) => {
+    res.json({ playlists: [] });
+  });
+  app.get('/api/chat/music/playlists', (_req, res) => {
+    res.json({ playlists: [] });
+  });
+  app.get('/api/chat/me', (_req, res) => {
+    res.json({ user: null });
+  });
+  app.get('/__argon/renew', (_req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send('<!doctype html><script>try{parent.postMessage({argonRenew:true},location.origin)}catch{}</script>');
+  });
+
+  // Blueify Home (fetches directly from bikesense YTM sections, with YouTube fallback)
+  app.get('/api/blueify/home', async (_req, res) => {
+    const now = Date.now();
+    if (blueifyHomeCache && now - blueifyHomeCache.at < 15 * 60 * 1000 && blueifyHomeCache.sections.length > 0) {
+      setNoCdnCacheHeaders(res);
+      res.json({ sections: blueifyHomeCache.sections });
+      return;
+    }
+    try {
+      // 1. Try bikesense's exact YTM home endpoint
+      const upRes = await fetch('https://bikesense.org/api/music/ytm/home?limit=12', {
+        headers: { 'User-Agent': UA, Referer: 'https://bikesense.org/pages/music.html' },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (upRes.ok) {
+        const text = await upRes.text();
+        const sections: Array<{ section: string; tracks: ReturnType<typeof mapBikesenseTrack>[] }> = [];
+        for (const line of text.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          try {
+            const parsed = JSON.parse(line.slice(6)) as {
+              section?: string;
+              tracks?: BikesenseTrackRaw[];
+            };
+            if (parsed.section && Array.isArray(parsed.tracks) && parsed.tracks.length > 0) {
+              sections.push({
+                section: parsed.section,
+                tracks: parsed.tracks.map(mapBikesenseTrack),
+              });
+            }
+          } catch {
+            // ignore malformed line
+          }
+        }
+        if (sections.length > 0) {
+          blueifyHomeCache = { at: now, sections };
+          setNoCdnCacheHeaders(res);
+          res.json({ sections });
+          return;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+
+    // 2. Fallback to clean studio search queries if bikesense home is temporarily slow
+    try {
+      const results = await Promise.all(
+        BLUEIFY_HOME_QUERIES.map(async ({ section, query }) => {
+          try {
+            const data = await fetchYouTubeSearch(query, 'videos');
+            const tracks = (data.videos || [])
+              .filter((v) => !v.isShort && v.videoId && !v.isLive)
+              .sort((a, b) => scoreStudioAudio(b) - scoreStudioAudio(a))
+              .slice(0, 12)
+              .map(mapYouTubeToBlueifyTrack);
+            return { section, tracks };
+          } catch {
+            return { section, tracks: [] };
+          }
+        })
+      );
+      const sections = results.filter((s) => s.tracks.length > 0);
+      if (sections.length > 0) {
+        blueifyHomeCache = { at: now, sections };
+      }
+      setNoCdnCacheHeaders(res);
+      res.json({ sections });
+    } catch {
+      res.status(502).json({ error: 'Could not load Blueify home right now.', sections: [] });
+    }
+  });
+
+  // Blueify Search (fetches directly from bikesense YTM search, with YouTube fallback)
+  app.get('/api/blueify/search', async (req, res) => {
+    const q = String(req.query.q || '').trim().slice(0, 140);
+    if (!q) {
+      res.json({ tracks: [] });
+      return;
+    }
+    try {
+      // 1. Try bikesense's exact YTM search endpoint
+      const upRes = await fetch(`https://bikesense.org/api/music/ytm/search?q=${encodeURIComponent(q)}&limit=30`, {
+        headers: { 'User-Agent': UA, Referer: 'https://bikesense.org/pages/music.html' },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (upRes.ok) {
+        const text = await upRes.text();
+        const tracks: ReturnType<typeof mapBikesenseTrack>[] = [];
+        for (const line of text.split('\n')) {
+          if (!line.startsWith('data: ')) continue;
+          try {
+            const t = JSON.parse(line.slice(6)) as BikesenseTrackRaw;
+            if (t && t.id) {
+              tracks.push(mapBikesenseTrack(t));
+            }
+          } catch {
+            // ignore malformed line
+          }
+        }
+        if (tracks.length > 0) {
+          setNoCdnCacheHeaders(res);
+          res.json({ tracks });
+          return;
+        }
+      }
+    } catch {
+      // fallback below
+    }
+
+    // 2. Fallback to clean studio search queries if bikesense search is temporarily slow
+    try {
+      const data = await fetchYouTubeSearch(`${q} official audio`, 'videos');
+      const tracks = (data.videos || [])
+        .filter((v) => !v.isShort && v.videoId && !v.isLive)
+        .sort((a, b) => scoreStudioAudio(b) - scoreStudioAudio(a))
+        .slice(0, 24)
+        .map(mapYouTubeToBlueifyTrack);
+      setNoCdnCacheHeaders(res);
+      res.json({ tracks });
+    } catch {
+      res.status(502).json({ error: 'Song search failed.', tracks: [] });
+    }
+  });
+
+  app.get('/api/blueify/lyrics', async (req, res) => {
+    const artist = String(req.query.artist || '').trim().slice(0, 100);
+    const title = String(req.query.title || '').trim().slice(0, 120);
+    const reqDuration = Number(req.query.duration || 0);
+    if (!title) {
+      res.json({ syncedLyrics: null, plainLyrics: null, duration: null });
+      return;
+    }
+    const durBucket = Number.isFinite(reqDuration) && reqDuration > 0 ? Math.round(reqDuration) : 0;
+    const cacheKey = `${artist.toLowerCase()}::${title.toLowerCase()}::${durBucket}`;
+    const cached = blueifyLyricsCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 60 * 60 * 1000) {
+      res.json(cached.data);
+      return;
+    }
+    try {
+      const params = new URLSearchParams({ track_name: title });
+      if (artist) params.set('artist_name', artist);
+      if (durBucket > 0) params.set('duration', String(durBucket));
+      const exactRes = await fetch(`https://lrclib.net/api/get?${params.toString()}`, {
+        headers: { 'User-Agent': 'StudyMathBlueify/1.0' },
+        signal: AbortSignal.timeout(7000),
+      });
+      let payload = {
+        syncedLyrics: null as string | null,
+        plainLyrics: null as string | null,
+        duration: null as number | null,
+      };
+      if (exactRes.ok) {
+        const d = (await exactRes.json()) as {
+          syncedLyrics?: string | null;
+          plainLyrics?: string | null;
+          duration?: number | null;
+        };
+        payload = {
+          syncedLyrics: d.syncedLyrics || null,
+          plainLyrics: d.plainLyrics || null,
+          duration: typeof d.duration === 'number' ? d.duration : null,
+        };
+      } else {
+        const sq = encodeURIComponent(`${artist} ${title}`.trim());
+        const searchRes = await fetch(`https://lrclib.net/api/search?q=${sq}`, {
+          headers: { 'User-Agent': 'StudyMathBlueify/1.0' },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (searchRes.ok) {
+          const arr = (await searchRes.json()) as Array<{
+            syncedLyrics?: string | null;
+            plainLyrics?: string | null;
+            duration?: number | null;
+          }>;
+          const syncedHits = arr.filter((x) => Boolean(x.syncedLyrics));
+          const pool = syncedHits.length > 0 ? syncedHits : arr;
+          let hit = pool[0];
+          if (durBucket > 0 && pool.length > 1) {
+            hit = [...pool].sort((a, b) => {
+              const da = typeof a.duration === 'number' ? Math.abs(a.duration - durBucket) : 9999;
+              const db = typeof b.duration === 'number' ? Math.abs(b.duration - durBucket) : 9999;
+              return da - db;
+            })[0];
+          }
+          if (hit) {
+            payload = {
+              syncedLyrics: hit.syncedLyrics || null,
+              plainLyrics: hit.plainLyrics || null,
+              duration: typeof hit.duration === 'number' ? hit.duration : null,
+            };
+          }
+        }
+      }
+      if (blueifyLyricsCache.size > 300) {
+        const firstKey = blueifyLyricsCache.keys().next().value;
+        if (firstKey) blueifyLyricsCache.delete(firstKey);
+      }
+      blueifyLyricsCache.set(cacheKey, { at: Date.now(), data: payload });
+      setNoCdnCacheHeaders(res);
+      res.json(payload);
+    } catch {
+      res.json({ syncedLyrics: null, plainLyrics: null, duration: null });
+    }
+  });
+
   app.get('/api/youtube/watch', async (req, res) => {
     const v = String(req.query.v || '').trim();
     if (!isValidYouTubeId(v)) {
@@ -2753,6 +3277,8 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 4. FRONTEND SERVING (Vite middlewares in dev, dist/ in production)
   // ---------------------------------------------------------------------------
+  app.use(express.static(path.resolve(__dirname, 'public'), { maxAge: 0 }));
+
   if (!IS_PROD) {
     const { createServer } = await import('vite');
     const vite = await createServer({

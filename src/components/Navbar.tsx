@@ -8,6 +8,10 @@ import {
   Disc3,
   PlayCircle,
   Youtube,
+  Music2,
+  MessageSquare,
+  Monitor,
+  Link2,
   EyeOff,
   ShieldAlert,
   User,
@@ -17,6 +21,10 @@ import { TikTokLogoMark } from './TikTokSection';
 
 export type ActiveTab =
   | 'games'
+  | 'blueify'
+  | 'chat'
+  | 'vms'
+  | 'linkgen'
   | 'soundboard'
   | 'tools'
   | 'html-runner'
@@ -39,6 +47,10 @@ interface NavbarProps {
 
 const NAV_ITEMS: { id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'games', label: 'Games', icon: Gamepad2 },
+  { id: 'blueify', label: 'Blueify', icon: Music2 },
+  { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'vms', label: 'VMs', icon: Monitor },
+  { id: 'linkgen', label: 'Linkgen', icon: Link2 },
   { id: 'soundboard', label: 'Soundboard', icon: Volume2 },
   { id: 'tools', label: 'Tools', icon: Wrench },
   { id: 'html-runner', label: 'HTML', icon: FileCode2 },
@@ -90,33 +102,40 @@ export const Navbar: React.FC<NavbarProps> = ({
             const active = activeTab === id;
             const isYouTube = id === 'youtube';
             const isTikTok = id === 'tiktok';
+            const isBlueify = id === 'blueify';
             return (
               <button
                 key={id}
                 onClick={() => onSelectTab(id)}
                 className={`relative px-2 xl:px-2.5 py-1.5 rounded-lg text-xs xl:text-[13px] font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors shrink-0 ${
                   active
-                    ? isYouTube
-                      ? 'text-white bg-red-600/20 border border-red-500/40'
-                      : isTikTok
-                        ? 'text-white bg-[#fe2c55]/15 border border-[#25f4ee]/40'
-                        : 'text-white bg-white/[0.08]'
+                    ? isBlueify
+                      ? 'text-white bg-sky-600/20 border border-sky-500/40'
+                      : isYouTube
+                        ? 'text-white bg-red-600/20 border border-red-500/40'
+                        : isTikTok
+                          ? 'text-white bg-[#fe2c55]/15 border border-[#25f4ee]/40'
+                          : 'text-white bg-white/[0.08]'
                     : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
                 }`}
               >
                 <Icon
                   className={`w-3.5 h-3.5 xl:w-4 xl:h-4 ${
-                    isYouTube
+                    isBlueify
                       ? active
-                        ? 'text-red-400'
-                        : 'text-red-500/80'
-                      : isTikTok
+                        ? 'text-sky-400'
+                        : 'text-sky-400/80'
+                      : isYouTube
                         ? active
-                          ? 'opacity-100'
-                          : 'opacity-80'
-                        : active
-                          ? 'text-indigo-400'
-                          : 'text-slate-500'
+                          ? 'text-red-400'
+                          : 'text-red-500/80'
+                        : isTikTok
+                          ? active
+                            ? 'opacity-100'
+                            : 'opacity-80'
+                          : active
+                            ? 'text-indigo-400'
+                            : 'text-slate-500'
                   }`}
                 />
                 <span>{label}</span>

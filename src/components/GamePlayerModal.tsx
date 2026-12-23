@@ -21,6 +21,7 @@ import {
 import { openAboutBlankCloak } from '../utils/cloakManager';
 import { UniversalControlsOverlay } from './UniversalControlsOverlay';
 import { detectTouchDevice, getRecommendedControls } from '../utils/universalControls';
+import { useProfile } from '../contexts/ProfileContext';
 
 interface GamePlayerModalProps {
   item: CatalogItem | null;
@@ -87,12 +88,56 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
     nativeFsActiveRef.current = false;
   }, [item, preferredSource]);
 
+  const { profile, authHeaders } = useProfile();
+  const [lethalOwnerTicket, setLethalOwnerTicket] = useState<string | null>(null);
+  const [ticketReady, setTicketReady] = useState(false);
+
   const isLethalApe = Boolean(
     item &&
       (item.id === 'lethal-ape' ||
         item.id === 'lethal-ape-webport' ||
         /lethal\s*ape/i.test(item.title))
   );
+  const isLethalApeOwner = Boolean(isLethalApe && profile.isOwner);
+
+  useEffect(() => {
+    if (!isLethalApeOwner) {
+      setOwnerModalOpen(false);
+      setLethalOwnerTicket(null);
+      setTicketReady(true);
+      return;
+    }
+    let cancelled = false;
+    setTicketReady(false);
+    const fallbackTimer = window.setTimeout(() => {
+      if (!cancelled) setTicketReady(true);
+    }, 800);
+    fetch('/api/lethal-ape/owner-ticket', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'StudyMath',
+        ...authHeaders(),
+      },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { ticket?: string } | null) => {
+        if (cancelled) return;
+        window.clearTimeout(fallbackTimer);
+        setLethalOwnerTicket(typeof data?.ticket === 'string' && data.ticket ? data.ticket : null);
+        setTicketReady(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        window.clearTimeout(fallbackTimer);
+        setLethalOwnerTicket(null);
+        setTicketReady(true);
+      });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [isLethalApeOwner, item?.id, sourceIndex, authHeaders]);
 
   // Lock background page scrolling while game modal is open
   useEffect(() => {
@@ -213,7 +258,14 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
     source: activeSource.s,
   });
   const hostUrl = buildGameHostUrl(activeSource.s, activeSource.p);
-  const frameSrc = reloadNonce > 0 ? `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_r=${reloadNonce}` : hostUrl;
+  const signedHostUrl =
+    isLethalApeOwner && lethalOwnerTicket
+      ? `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_lao=${encodeURIComponent(lethalOwnerTicket)}`
+      : hostUrl;
+  const frameSrc =
+    reloadNonce > 0
+      ? `${signedHostUrl}${signedHostUrl.includes('?') ? '&' : '?'}_r=${reloadNonce}`
+      : signedHostUrl;
 
   const requestNativeFullscreen = async (el: HTMLElement | null): Promise<boolean> => {
     if (!el) return false;
@@ -290,7 +342,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
   };
 
   const handleLaunchCloak = () => {
-    const absUrl = new URL(hostUrl, window.location.origin).toString();
+    const absUrl = new URL(signedHostUrl, window.location.origin).toString();
     openAboutBlankCloak(absUrl, 'Classes');
   };
 
@@ -392,7 +444,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
               <span className="hidden sm:inline">Controls</span>
             </button>
 
-            {isLethalApe && (
+            {isLethalApeOwner && (
               <button
                 type="button"
                 onClick={() => setOwnerModalOpen(true)}
@@ -477,33 +529,35 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
           </div>
         )}
 
-        <iframe
-          ref={iframeRef}
-          key={`${item.id}-${sourceIndex}-${reloadNonce}`}
-          src={frameSrc}
-          title={item.title}
-          onLoad={() => {
-            setIsLoading(false);
-            try {
-              iframeRef.current?.focus();
-            } catch {
-              // ignore focus error
-            }
-          }}
-          onPointerDown={() => {
-            try {
-              iframeRef.current?.focus();
-            } catch {
-              // ignore focus error
-            }
-          }}
-          sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
-          allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; xr-spatial-tracking; microphone; cross-origin-isolated"
-          className="relative z-0 w-full h-full border-0 block bg-black pointer-events-auto"
-        />
+        {(!isLethalApeOwner || ticketReady) && (
+          <iframe
+            ref={iframeRef}
+            key={`${item.id}-${sourceIndex}-${reloadNonce}-${isLethalApeOwner ? lethalOwnerTicket || 'no-ticket' : 'user'}`}
+            src={frameSrc}
+            title={item.title}
+            onLoad={() => {
+              setIsLoading(false);
+              try {
+                iframeRef.current?.focus();
+              } catch {
+                // ignore focus error
+              }
+            }}
+            onPointerDown={() => {
+              try {
+                iframeRef.current?.focus();
+              } catch {
+                // ignore focus error
+              }
+            }}
+            sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-forms"
+            allow="fullscreen; autoplay; gamepad; clipboard-read; clipboard-write; xr-spatial-tracking; microphone; cross-origin-isolated"
+            className="relative z-0 w-full h-full border-0 block bg-black pointer-events-auto"
+          />
+        )}
       </div>
 
-      {isLethalApe && (
+      {isLethalApeOwner && (
         <LethalApeOwnerModal
           isOpen={ownerModalOpen}
           onClose={() => setOwnerModalOpen(false)}

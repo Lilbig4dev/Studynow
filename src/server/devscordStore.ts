@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import {
   computeInitials,
+  isChannelLocked,
   SERVER_COLORS,
   type DevscordAttachment,
   type DevscordChannel,
@@ -102,6 +103,7 @@ function buildDefaultState(): PersistedDevscordState {
         kind: 'text',
         category: 'INFORMATION',
         topic: 'Updates for StudyMath, Gilla, and LILBIG4DEVS releases.',
+        locked: true,
         createdAt: now,
       },
       {
@@ -111,6 +113,7 @@ function buildDefaultState(): PersistedDevscordState {
         kind: 'text',
         category: 'INFORMATION',
         topic: 'Be cool, respect players, and keep links clean.',
+        locked: true,
         createdAt: now,
       },
       {
@@ -310,6 +313,14 @@ export class DevscordStore {
         const raw = fs.readFileSync(this.storagePath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<PersistedDevscordState>;
         if (parsed && Array.isArray(parsed.servers) && parsed.servers.length > 0) {
+          for (const srv of parsed.servers) {
+            if (!Array.isArray(srv.channels)) continue;
+            for (const ch of srv.channels) {
+              if (ch && ch.kind === 'text' && typeof ch.locked !== 'boolean' && isChannelLocked(ch)) {
+                ch.locked = true;
+              }
+            }
+          }
           return {
             version: 1,
             servers: parsed.servers,
@@ -365,11 +376,12 @@ export class DevscordStore {
     avatarUrl?: string;
     customStatus?: string;
     preferredStatus?: PresenceStatus;
+    allowOwnerElevation?: boolean;
   }): DevscordUserSummary {
     const cleanName = sanitizeUsername(input.username) || `Guest-${input.userKey.slice(-4).toUpperCase()}`;
     const avatarCheck = validateAvatarUrl(input.avatarUrl || '');
     const safeAvatar = avatarCheck.ok ? avatarCheck.value : '';
-    const isOwner = isOwnerUsername(cleanName);
+    const isOwner = input.allowOwnerElevation === false ? false : isOwnerUsername(cleanName);
     const existing = this.state.users[input.userKey];
     const now = Date.now();
 
@@ -677,7 +689,7 @@ export class DevscordStore {
   public createChannel(
     userKey: string,
     serverId: string,
-    input: { name: unknown; kind: unknown; category?: unknown; topic?: unknown }
+    input: { name: unknown; kind: unknown; category?: unknown; topic?: unknown; locked?: unknown }
   ): { ok: true; channel: DevscordChannel; server: DevscordServer } | { ok: false; error: string } {
     const server = this.getServerById(serverId);
     if (!server) return { ok: false, error: 'Server not found.' };
@@ -698,6 +710,13 @@ export class DevscordStore {
       .trim()
       .replace(/[\u0000-\u001F\u007F]/g, '')
       .slice(0, 140);
+    const defaultLocked = kind === 'text' && (name === 'announcements' || name === 'rules');
+    const locked =
+      kind === 'text'
+        ? typeof input.locked === 'boolean'
+          ? input.locked
+          : defaultLocked
+        : false;
 
     const channel: DevscordChannel = {
       id: makeId(kind === 'voice' ? 'vc' : 'ch'),
@@ -706,6 +725,7 @@ export class DevscordStore {
       kind,
       category,
       topic,
+      ...(kind === 'text' ? { locked } : {}),
       createdAt: Date.now(),
     };
 
@@ -718,7 +738,7 @@ export class DevscordStore {
     userKey: string,
     serverId: string,
     channelId: string,
-    patch: { name?: unknown; topic?: unknown }
+    patch: { name?: unknown; topic?: unknown; category?: unknown; locked?: unknown }
   ): { ok: true; channel: DevscordChannel; server: DevscordServer } | { ok: false; error: string } {
     const server = this.getServerById(serverId);
     if (!server) return { ok: false, error: 'Server not found.' };
@@ -740,6 +760,19 @@ export class DevscordStore {
         .trim()
         .replace(/[\u0000-\u001F\u007F]/g, '')
         .slice(0, 140);
+    }
+    if (typeof patch.category === 'string') {
+      const cleanCat = patch.category
+        .trim()
+        .replace(/[\u0000-\u001F\u007F]/g, '')
+        .toUpperCase()
+        .slice(0, 32);
+      if (cleanCat) {
+        channel.category = cleanCat;
+      }
+    }
+    if (channel.kind === 'text' && typeof patch.locked === 'boolean') {
+      channel.locked = patch.locked;
     }
     this.scheduleSave();
     return { ok: true, channel, server };
@@ -831,6 +864,9 @@ export class DevscordStore {
     if (!loc) return { ok: false, error: 'Channel not found.' };
     if (loc.channel.kind === 'voice') {
       return { ok: false, error: 'Voice channels do not store text history directly.' };
+    }
+    if (loc.kind === 'server' && isChannelLocked(loc.channel) && !this.canManageServer(userKey, loc.server)) {
+      return { ok: false, error: 'This channel is locked. Only the owner can send messages here.' };
     }
 
     const author = this.state.users[userKey];

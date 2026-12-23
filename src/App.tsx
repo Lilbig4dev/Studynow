@@ -15,6 +15,10 @@ import { IsoRunnerSection } from './components/IsoRunnerSection';
 import { WatchSection } from './components/WatchSection';
 import { YouTubeSection } from './components/YouTubeSection';
 import { TikTokSection } from './components/TikTokSection';
+import { BlueifySection } from './components/BlueifySection';
+import { VmsSection } from './components/VmsSection';
+import { LinkgenSection } from './components/LinkgenSection';
+import { ChatSection } from './components/ChatSection';
 import { useProfile } from './contexts/ProfileContext';
 import { useOnlinePresence } from './hooks/useOnlinePresence';
 import { applyTabCloak } from './utils/cloakManager';
@@ -37,6 +41,10 @@ const PAGE_SIZE = 60;
 
 const VALID_TABS: ReadonlySet<ActiveTab> = new Set([
   'games',
+  'blueify',
+  'chat',
+  'vms',
+  'linkgen',
   'soundboard',
   'tools',
   'html-runner',
@@ -45,6 +53,16 @@ const VALID_TABS: ReadonlySet<ActiveTab> = new Set([
   'watch',
   'youtube',
   'tiktok',
+]);
+
+const NON_ISOLATED_TABS: ReadonlySet<ActiveTab> = new Set([
+  'youtube',
+  'tiktok',
+  'watch',
+  'blueify',
+  'vms',
+  'chat',
+  'linkgen',
 ]);
 
 function getInitialTabFromUrl(): ActiveTab {
@@ -287,31 +305,33 @@ export default function App() {
     return <AuthGate onlineCount={onlineCount} />;
   }
 
+  const handleSelectTab = (tab: ActiveTab) => {
+    const url = new URL(window.location.href);
+    const isIsolated = window.crossOriginIsolated || url.searchParams.get('isolated') === '1';
+    if (tab === 'exe-runner' && !window.crossOriginIsolated) {
+      url.searchParams.set('isolated', '1');
+      url.searchParams.set('tab', tab);
+      window.location.assign(url.toString());
+      return;
+    }
+    if (NON_ISOLATED_TABS.has(tab) && isIsolated) {
+      url.searchParams.delete('isolated');
+      url.searchParams.set('tab', tab);
+      window.location.assign(url.toString());
+      return;
+    }
+    url.searchParams.set('tab', tab);
+    window.history.replaceState(null, '', url.toString());
+    setActiveTab(tab);
+    setActiveItem(null);
+    setSearch('');
+  };
+
   return (
     <div className="min-h-screen bg-[#090b10] text-slate-100 flex flex-col">
       <Navbar
         activeTab={activeTab}
-        onSelectTab={(tab) => {
-          const url = new URL(window.location.href);
-          const isIsolated = window.crossOriginIsolated || url.searchParams.get('isolated') === '1';
-          if (tab === 'exe-runner' && !window.crossOriginIsolated) {
-            url.searchParams.set('isolated', '1');
-            url.searchParams.set('tab', tab);
-            window.location.assign(url.toString());
-            return;
-          }
-          if ((tab === 'youtube' || tab === 'tiktok' || tab === 'watch') && isIsolated) {
-            url.searchParams.delete('isolated');
-            url.searchParams.set('tab', tab);
-            window.location.assign(url.toString());
-            return;
-          }
-          url.searchParams.set('tab', tab);
-          window.history.replaceState(null, '', url.toString());
-          setActiveTab(tab);
-          setActiveItem(null);
-          setSearch('');
-        }}
+        onSelectTab={handleSelectTab}
         panicKey={panicKey}
         onOpenCloak={() => setIsCloakOpen(true)}
         onTriggerPanic={handleTriggerPanic}
@@ -321,7 +341,18 @@ export default function App() {
       />
 
       <main className="flex-1">
-        {activeTab === 'tiktok' ? (
+        {activeTab === 'blueify' ? (
+          <BlueifySection />
+        ) : activeTab === 'chat' ? (
+          <ChatSection onOpenProfile={() => setProfileModalOpen(true)} />
+        ) : activeTab === 'vms' ? (
+          <VmsSection
+            onOpenExeRunner={() => handleSelectTab('exe-runner')}
+            onOpenIsoRunner={() => handleSelectTab('iso-runner')}
+          />
+        ) : activeTab === 'linkgen' ? (
+          <LinkgenSection games={catalog?.games || []} />
+        ) : activeTab === 'tiktok' ? (
           <TikTokSection />
         ) : activeTab === 'youtube' ? (
           <YouTubeSection />

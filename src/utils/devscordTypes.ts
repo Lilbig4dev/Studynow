@@ -19,8 +19,24 @@ export interface DevscordChannel {
   kind: ChannelKind;
   category: string;
   topic: string;
+  locked?: boolean;
   createdAt: number;
   dmParticipantKeys?: string[];
+}
+
+export function isChannelLocked(
+  channel: Pick<DevscordChannel, 'id' | 'name' | 'kind' | 'locked'> | null | undefined
+): boolean {
+  if (!channel || channel.kind !== 'text') return false;
+  if (typeof channel.locked === 'boolean') return channel.locked;
+  const idLower = (channel.id || '').toLowerCase();
+  const nameLower = (channel.name || '').trim().toLowerCase();
+  return (
+    idLower === 'ch-announcements' ||
+    idLower === 'ch-rules' ||
+    nameLower === 'announcements' ||
+    nameLower === 'rules'
+  );
 }
 
 export interface DevscordAttachment {

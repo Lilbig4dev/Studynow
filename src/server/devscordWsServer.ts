@@ -2,12 +2,14 @@ import type { Server as HttpServer } from 'node:http';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { DevscordStore } from './devscordStore.ts';
+import type { AuthStore, AuthUser } from './authStore.ts';
 import {
+  isChannelLocked,
   makeUserKey,
   type DevscordVoiceParticipant,
   type PresenceStatus,
 } from '../utils/devscordTypes.ts';
-import { sanitizeUsername, validateAvatarUrl } from '../utils/profileUtils.ts';
+import { isOwnerUsername, sanitizeUsername, validateAvatarUrl } from '../utils/profileUtils.ts';
 
 export const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -39,7 +41,24 @@ function safeSend(ws: WebSocket, payload: unknown): void {
   }
 }
 
-export function attachDevscordWebSocketServer(httpServer: HttpServer, store = new DevscordStore()) {
+function readCookieToken(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    if (part.slice(0, idx).trim() === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
+}
+
+export function attachDevscordWebSocketServer(
+  httpServer: HttpServer,
+  store = new DevscordStore(),
+  authStore?: AuthStore,
+  sessionCookieName = 'studymath_session'
+) {
   const sessions = new Map<string, DevscordSession>();
   const voiceParticipants = new Map<string, DevscordVoiceParticipant>();
 
@@ -134,12 +153,24 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
   wss.on('connection', (ws, req) => {
     const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const initialClientId = parsed.searchParams.get('cid') || crypto.randomUUID().slice(0, 12);
-    const initialUsername = sanitizeUsername(parsed.searchParams.get('u') || '');
-    const initialKey = makeUserKey(initialUsername, initialClientId);
+    const cookieToken = readCookieToken(req.headers.cookie, sessionCookieName);
+    const verifiedInitial: AuthUser | null = authStore ? authStore.verifySession(cookieToken) : null;
+
+    const rawInitialUsername = sanitizeUsername(parsed.searchParams.get('u') || '');
+    const initialUsername = verifiedInitial
+      ? verifiedInitial.username
+      : authStore && isOwnerUsername(rawInitialUsername)
+        ? ''
+        : rawInitialUsername;
+    const initialKey = verifiedInitial
+      ? `name:${verifiedInitial.userKey}`
+      : makeUserKey(initialUsername, initialClientId);
 
     const userRecord = store.upsertUser({
       userKey: initialKey,
       username: initialUsername,
+      avatarUrl: verifiedInitial?.avatarUrl || '',
+      allowOwnerElevation: authStore ? Boolean(verifiedInitial?.isOwner) : true,
     });
 
     const session: DevscordSession = {
@@ -178,8 +209,15 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
             typeof msg.clientId === 'string' && msg.clientId.trim()
               ? msg.clientId.trim().slice(0, 40)
               : session.clientId;
-          const username = sanitizeUsername(msg.username);
-          const avatarCheck = validateAvatarUrl(msg.avatarUrl);
+          const helloToken = typeof msg.token === 'string' ? msg.token : cookieToken;
+          const verifiedUser: AuthUser | null = authStore ? authStore.verifySession(helloToken) : null;
+          const reqUsername = sanitizeUsername(msg.username);
+          const username = verifiedUser
+            ? verifiedUser.username
+            : authStore && isOwnerUsername(reqUsername)
+              ? ''
+              : reqUsername;
+          const avatarCheck = validateAvatarUrl(verifiedUser ? verifiedUser.avatarUrl : msg.avatarUrl);
           const avatarUrl = avatarCheck.ok ? avatarCheck.value : '';
           const reqStatus =
             msg.status === 'online' ||
@@ -190,13 +228,16 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
               : session.status;
           const customStatus = typeof msg.customStatus === 'string' ? msg.customStatus : undefined;
 
-          const nextKey = makeUserKey(username, clientId);
+          const nextKey = verifiedUser
+            ? `name:${verifiedUser.userKey}`
+            : makeUserKey(username, clientId);
           const updatedUser = store.upsertUser({
             userKey: nextKey,
             username,
             avatarUrl,
             preferredStatus: reqStatus,
             customStatus,
+            allowOwnerElevation: authStore ? Boolean(verifiedUser?.isOwner) : true,
           });
 
           session.clientId = clientId;
@@ -338,6 +379,10 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
         case 'typing': {
           const channelId = typeof msg.channelId === 'string' ? msg.channelId : '';
           if (!channelId || !store.canAccessChannel(session.userKey, channelId)) return;
+          const loc = store.findChannelLocation(channelId);
+          if (loc?.kind === 'server' && isChannelLocked(loc.channel) && !store.canManageServer(session.userKey, loc.server)) {
+            return;
+          }
           broadcastToChannel(
             channelId,
             {
@@ -449,6 +494,7 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
             kind: msg.kind,
             category: msg.category,
             topic: msg.topic,
+            locked: msg.locked,
           });
           if (!res.ok) {
             safeSend(ws, { t: 'error', error: res.error });
@@ -465,6 +511,8 @@ export function attachDevscordWebSocketServer(httpServer: HttpServer, store = ne
           const res = store.updateChannel(session.userKey, serverId, channelId, {
             name: msg.name,
             topic: msg.topic,
+            category: msg.category,
+            locked: msg.locked,
           });
           if (!res.ok) {
             safeSend(ws, { t: 'error', error: res.error });

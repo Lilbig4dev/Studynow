@@ -316,6 +316,324 @@ export function buildPhotonV18LocalInstantiateEvent(
   return new Uint8Array(out);
 }
 
+export interface ParsedPhotonViewPosition {
+  viewId: number;
+  x: number;
+  y: number;
+  z: number;
+  bytes: Uint8Array;
+}
+
+export interface ParsedRaiseEventPositions {
+  eventCode: number;
+  prefabName?: string;
+  instantiateViewId?: number;
+  serverTimeBytes?: Uint8Array;
+  positions: ParsedPhotonViewPosition[];
+}
+
+function isReasonableWorldCoord(x: number, y: number, z: number): boolean {
+  return (
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(z) &&
+    Math.abs(x) <= 2500 &&
+    Math.abs(y) <= 2500 &&
+    Math.abs(z) <= 2500
+  );
+}
+
+function decodeGp18TypedValue(
+  u8: Uint8Array,
+  pos: number,
+  typeCode: number,
+  depth = 0
+): { kind: string; val?: unknown; bytes?: Uint8Array; raw?: Uint8Array; x?: number; y?: number; z?: number; next: number } {
+  if (depth > 10 || pos > u8.length) return { kind: 'eof', next: u8.length };
+  const t = typeCode & 0xff;
+  if (t === 0x00 || t === 0x08 || t === 0x1b || t === 0x1c) {
+    return { kind: 'prim', val: t === 0x1c ? true : t === 0x1b ? false : null, next: pos };
+  }
+  if (t === 0x1d || t === 0x1e || t === 0x1f || t === 0x20 || t === 0x21 || t === 0x22) {
+    return { kind: 'int', val: 0, next: pos };
+  }
+  if (t === 0x02 || t === 0x03 || t === 0x0b || t === 0x0c || t === 0x0f || t === 0x10) {
+    if (pos + 1 > u8.length) return { kind: 'eof', next: u8.length };
+    const b = u8[pos];
+    const v = t === 0x0c || t === 0x10 ? -b : t === 0x02 ? b !== 0 : b;
+    return { kind: typeof v === 'number' ? 'int' : 'prim', val: v, next: pos + 1 };
+  }
+  if (t === 0x04 || t === 0x0d || t === 0x0e || t === 0x11 || t === 0x12) {
+    if (pos + 2 > u8.length) return { kind: 'eof', next: u8.length };
+    const raw = u8[pos] | (u8[pos + 1] << 8);
+    let v = raw;
+    if (t === 0x04 && raw >= 0x8000) v = raw - 0x10000;
+    else if (t === 0x0e || t === 0x12) v = -raw;
+    return { kind: 'int', val: v, next: pos + 2 };
+  }
+  if (t === 0x05) {
+    return { kind: 'float', next: Math.min(u8.length, pos + 4) };
+  }
+  if (t === 0x06) {
+    return { kind: 'double', next: Math.min(u8.length, pos + 8) };
+  }
+  if (t === 0x07) {
+    const [len, p] = readVarUIntBuf(u8, pos);
+    const end = Math.min(u8.length, p + len);
+    const str = Buffer.from(u8.subarray(p, end)).toString('utf8');
+    return { kind: 'str', val: str, next: end };
+  }
+  if (t === 0x09) {
+    const start = Math.max(0, pos - 1);
+    const [zz, p] = readVarUIntBuf(u8, pos);
+    const val = (zz >>> 1) ^ -(zz & 1);
+    return { kind: 'int', val, raw: u8.slice(start, p), next: p };
+  }
+  if (t === 0x0a) {
+    let p = pos;
+    while (p < u8.length && (u8[p++] & 0x80) !== 0) {
+      // skip varULong
+    }
+    return { kind: 'long', next: p };
+  }
+  if (t === 0x13) {
+    if (pos >= u8.length) return { kind: 'eof', next: u8.length };
+    const code = u8[pos++];
+    const [len, p] = readVarUIntBuf(u8, pos);
+    const end = Math.min(u8.length, p + len);
+    if (code === 0x56 && len === 12 && end === p + 12) {
+      const dv = new DataView(u8.buffer, u8.byteOffset + p, 12);
+      const x = dv.getFloat32(0, false);
+      const y = dv.getFloat32(4, false);
+      const z = dv.getFloat32(8, false);
+      return { kind: 'vec3', x, y, z, bytes: u8.slice(p, end), next: end };
+    }
+    return { kind: 'custom', next: end };
+  }
+  if (t === 0x14) {
+    if (pos + 2 > u8.length) return { kind: 'eof', next: u8.length };
+    const kType = u8[pos++];
+    const vType = u8[pos++];
+    const [count, p0] = readVarUIntBuf(u8, pos);
+    let p = p0;
+    for (let i = 0; i < count && i < 256 && p < u8.length; i++) {
+      const kt = kType === 0 ? u8[p++] : kType;
+      p = decodeGp18TypedValue(u8, p, kt, depth + 1).next;
+      const vt = vType === 0 ? u8[p++] : vType;
+      p = decodeGp18TypedValue(u8, p, vt, depth + 1).next;
+    }
+    return { kind: 'dict', next: p };
+  }
+  if (t === 0x15) {
+    const [count, p0] = readVarUIntBuf(u8, pos);
+    let p = p0;
+    const entries: Array<{ key: unknown; val: ReturnType<typeof decodeGp18TypedValue> }> = [];
+    for (let i = 0; i < count && i < 256 && p < u8.length; i++) {
+      const kt = u8[p++];
+      const kr = decodeGp18TypedValue(u8, p, kt, depth + 1);
+      p = kr.next;
+      if (p >= u8.length) break;
+      const vt = u8[p++];
+      const vr = decodeGp18TypedValue(u8, p, vt, depth + 1);
+      p = vr.next;
+      entries.push({ key: kr.val, val: vr });
+    }
+    return { kind: 'table', val: entries, next: p };
+  }
+  if (t === 0x17) {
+    const [count, p0] = readVarUIntBuf(u8, pos);
+    let p = p0;
+    const items: Array<ReturnType<typeof decodeGp18TypedValue>> = [];
+    for (let i = 0; i < count && i < 256 && p < u8.length; i++) {
+      const it = u8[p++];
+      const ir = decodeGp18TypedValue(u8, p, it, depth + 1);
+      p = ir.next;
+      items.push(ir);
+    }
+    return { kind: 'array', val: items, next: p };
+  }
+  if (t >= 0x40 && t <= 0x7f) {
+    const elemType = t & 0x3f;
+    const [count, p0] = readVarUIntBuf(u8, pos);
+    if (elemType === 0x03 || elemType === 0x0b) {
+      return { kind: 'bytes', next: Math.min(u8.length, p0 + count) };
+    }
+    let p = p0;
+    for (let i = 0; i < count && i < 512 && p < u8.length; i++) {
+      p = decodeGp18TypedValue(u8, p, elemType, depth + 1).next;
+    }
+    return { kind: 'typed-array', next: p };
+  }
+  if (t >= 0x80) {
+    const code = t - 0x80;
+    const [len, p] = readVarUIntBuf(u8, pos);
+    const end = Math.min(u8.length, p + len);
+    if (code === 0x56 && len === 12 && end === p + 12) {
+      const dv = new DataView(u8.buffer, u8.byteOffset + p, 12);
+      const x = dv.getFloat32(0, false);
+      const y = dv.getFloat32(4, false);
+      const z = dv.getFloat32(8, false);
+      return { kind: 'vec3', x, y, z, bytes: u8.slice(p, end), next: end };
+    }
+    return { kind: 'custom', next: end };
+  }
+  return { kind: 'unknown', next: u8.length };
+}
+
+/**
+ * Type-safe GpBinaryV18 OpRaiseEvent (0xF3 0x02 0xFD) parser that extracts only genuine
+ * Vector3 positions belonging to the local player's PhotonVR rig, ignoring RPCs, Quaternions,
+ * out-of-world floats, and spawned prefabs.
+ */
+export function parsePhotonV18RaiseEventPositions(
+  u8: Uint8Array,
+  actorNr = 0,
+  playerViewId = 0,
+  spawnedViewIds: Record<number, boolean> = {}
+): ParsedRaiseEventPositions | null {
+  if (u8.length < 8 || u8[0] !== 0xf3 || u8[1] !== 0x02 || u8[2] !== 0xfd) {
+    return null;
+  }
+  const paramCount = u8[3];
+  let p = 4;
+  let eventCode = 0;
+  let dataVal: ReturnType<typeof decodeGp18TypedValue> | null = null;
+
+  for (let i = 0; i < paramCount && p + 1 < u8.length; i++) {
+    const paramKey = u8[p++];
+    const paramType = u8[p++];
+    const res = decodeGp18TypedValue(u8, p, paramType, 0);
+    p = res.next;
+    if (paramKey === 0xf4 && typeof res.val === 'number') {
+      eventCode = res.val;
+    } else if (paramKey === 0xf5) {
+      dataVal = res;
+    }
+  }
+
+  if (!dataVal) return { eventCode, positions: [] };
+
+  const isOwnedRigViewId = (vid: number): boolean => {
+    if (!Number.isInteger(vid) || vid <= 0 || spawnedViewIds[vid]) return false;
+    if (actorNr > 0) {
+      return vid >= actorNr * 1000 + 1 && vid < actorNr * 1000 + 20;
+    }
+    if (playerViewId > 0) {
+      return vid >= playerViewId && vid < playerViewId + 20;
+    }
+    return true;
+  };
+
+  if (eventCode === 202 && dataVal.kind === 'table' && Array.isArray(dataVal.val)) {
+    const entries = dataVal.val as Array<{ key: unknown; val: ReturnType<typeof decodeGp18TypedValue> }>;
+    let prefabName = '';
+    let instVid = 0;
+    let instVec: ParsedPhotonViewPosition | null = null;
+    for (const ent of entries) {
+      if (ent.key === 0 && typeof ent.val.val === 'string') {
+        prefabName = ent.val.val;
+      } else if (ent.key === 7 && typeof ent.val.val === 'number') {
+        instVid = ent.val.val;
+      } else if (
+        ent.key === 1 &&
+        ent.val.kind === 'vec3' &&
+        ent.val.bytes &&
+        typeof ent.val.x === 'number' &&
+        typeof ent.val.y === 'number' &&
+        typeof ent.val.z === 'number' &&
+        isReasonableWorldCoord(ent.val.x, ent.val.y, ent.val.z)
+      ) {
+        instVec = {
+          viewId: 0,
+          x: ent.val.x,
+          y: ent.val.y,
+          z: ent.val.z,
+          bytes: ent.val.bytes,
+        };
+      }
+    }
+    if (instVec && instVid > 0) instVec.viewId = instVid;
+    const isPlayerPrefab = prefabName.indexOf('PhotonVR/Player') !== -1;
+    return {
+      eventCode,
+      prefabName,
+      instantiateViewId: instVid || undefined,
+      positions: isPlayerPrefab && instVec ? [instVec] : [],
+    };
+  }
+
+  if (eventCode !== 201 && eventCode !== 206) {
+    return { eventCode, positions: [] };
+  }
+
+  let serverTimeBytes: Uint8Array | undefined;
+  const batches: Array<Array<ReturnType<typeof decodeGp18TypedValue>>> = [];
+
+  if (dataVal.kind === 'array' && Array.isArray(dataVal.val)) {
+    const items = dataVal.val as Array<ReturnType<typeof decodeGp18TypedValue>>;
+    if (items[0]?.raw) serverTimeBytes = items[0].raw;
+    if (items.length > 2) {
+      if (items[2]?.kind === 'array') {
+        for (let i = 2; i < items.length; i++) {
+          if (items[i]?.kind === 'array' && Array.isArray(items[i].val)) {
+            batches.push(items[i].val as Array<ReturnType<typeof decodeGp18TypedValue>>);
+          }
+        }
+      } else {
+        // Flat PUN2 Object[] stream: group by owned ViewID markers
+        let currentBatch: Array<ReturnType<typeof decodeGp18TypedValue>> | null = null;
+        for (let i = 2; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === 'int' && typeof it.val === 'number' && it.val >= 1000) {
+            currentBatch = [it];
+            batches.push(currentBatch);
+          } else if (currentBatch) {
+            currentBatch.push(it);
+          }
+        }
+      }
+    }
+  } else if (dataVal.kind === 'table' && Array.isArray(dataVal.val)) {
+    const entries = dataVal.val as Array<{ key: unknown; val: ReturnType<typeof decodeGp18TypedValue> }>;
+    for (const ent of entries) {
+      if (ent.key === 0 && ent.val.raw) {
+        serverTimeBytes = ent.val.raw;
+      } else if (typeof ent.key === 'number' && ent.key >= 10 && ent.val.kind === 'array' && Array.isArray(ent.val.val)) {
+        batches.push(ent.val.val as Array<ReturnType<typeof decodeGp18TypedValue>>);
+      }
+    }
+  }
+
+  const positions: ParsedPhotonViewPosition[] = [];
+  for (const batch of batches) {
+    if (batch.length < 2) continue;
+    const vid = batch[0]?.kind === 'int' && typeof batch[0].val === 'number' ? batch[0].val : 0;
+    if (!isOwnedRigViewId(vid)) continue;
+    for (let k = 1; k < batch.length; k++) {
+      const item = batch[k];
+      if (
+        item.kind === 'vec3' &&
+        item.bytes &&
+        typeof item.x === 'number' &&
+        typeof item.y === 'number' &&
+        typeof item.z === 'number' &&
+        isReasonableWorldCoord(item.x, item.y, item.z)
+      ) {
+        positions.push({
+          viewId: vid,
+          x: item.x,
+          y: item.y,
+          z: item.z,
+          bytes: item.bytes,
+        });
+        break;
+      }
+    }
+  }
+
+  return { eventCode, serverTimeBytes, positions };
+}
+
 /**
  * Legacy GPBinary V16 helpers preserved for backwards compatibility in tests.
  */
@@ -693,6 +1011,9 @@ export function getLethalApeOwnerInjectScript(): string {
     spawnOffset: 25,
     serverTimeBytes: null,
     lastPosBytes: null,
+    lastPosCoords: null,
+    playerSubPositions: {},
+    spawnedViewIds: {},
     playerSpawned: false,
     rpcTickCount: 0,
     isFullscreen: false,
@@ -1033,17 +1354,307 @@ export function getLethalApeOwnerInjectScript(): string {
     return new Uint8Array(out);
   }
 
+  function isReasonableCoord(x, y, z) {
+    return (
+      typeof x === "number" && typeof y === "number" && typeof z === "number" &&
+      isFinite(x) && isFinite(y) && isFinite(z) &&
+      Math.abs(x) <= 2500 && Math.abs(y) <= 2500 && Math.abs(z) <= 2500
+    );
+  }
+
+  function decodeGp18Typed(u8, pos, typeCode, depth) {
+    if (depth > 10 || pos > u8.length) return { kind: "eof", next: u8.length };
+    var t = typeCode & 0xff;
+    if (t === 0x00 || t === 0x08 || t === 0x1b || t === 0x1c) {
+      return { kind: "prim", val: t === 0x1c ? true : (t === 0x1b ? false : null), next: pos };
+    }
+    if (t >= 0x1d && t <= 0x22) {
+      return { kind: "int", val: 0, next: pos };
+    }
+    if (t === 0x02 || t === 0x03 || t === 0x0b || t === 0x0c || t === 0x0f || t === 0x10) {
+      if (pos + 1 > u8.length) return { kind: "eof", next: u8.length };
+      var b = u8[pos];
+      var v = (t === 0x0c || t === 0x10) ? -b : (t === 0x02 ? b !== 0 : b);
+      return { kind: typeof v === "number" ? "int" : "prim", val: v, next: pos + 1 };
+    }
+    if (t === 0x04 || t === 0x0d || t === 0x0e || t === 0x11 || t === 0x12) {
+      if (pos + 2 > u8.length) return { kind: "eof", next: u8.length };
+      var raw = u8[pos] | (u8[pos + 1] << 8);
+      var sv = raw;
+      if (t === 0x04 && raw >= 0x8000) sv = raw - 0x10000;
+      else if (t === 0x0e || t === 0x12) sv = -raw;
+      return { kind: "int", val: sv, next: pos + 2 };
+    }
+    if (t === 0x05) return { kind: "float", next: Math.min(u8.length, pos + 4) };
+    if (t === 0x06) return { kind: "double", next: Math.min(u8.length, pos + 8) };
+    if (t === 0x07) {
+      var sp = readVarUInt(u8, pos);
+      var send = Math.min(u8.length, sp[1] + sp[0]);
+      var str = "";
+      try { str = new TextDecoder("utf8").decode(u8.subarray(sp[1], send)); } catch(e) {}
+      return { kind: "str", val: str, next: send };
+    }
+    if (t === 0x09) {
+      var rawStart = Math.max(0, pos - 1);
+      var zp = readVarUInt(u8, pos);
+      var zz = zp[0];
+      return { kind: "int", val: (zz >>> 1) ^ -(zz & 1), raw: u8.slice(rawStart, zp[1]), next: zp[1] };
+    }
+    if (t === 0x0a) {
+      var lp = pos;
+      while (lp < u8.length && (u8[lp++] & 0x80) !== 0) {}
+      return { kind: "long", next: lp };
+    }
+    if (t === 0x13) {
+      if (pos >= u8.length) return { kind: "eof", next: u8.length };
+      var code13 = u8[pos++];
+      var cp13 = readVarUInt(u8, pos);
+      var end13 = Math.min(u8.length, cp13[1] + cp13[0]);
+      if (code13 === 0x56 && cp13[0] === 12 && end13 === cp13[1] + 12) {
+        var dv13 = new DataView(u8.buffer, u8.byteOffset + cp13[1], 12);
+        return {
+          kind: "vec3",
+          x: dv13.getFloat32(0, false),
+          y: dv13.getFloat32(4, false),
+          z: dv13.getFloat32(8, false),
+          bytes: u8.slice(cp13[1], end13),
+          next: end13
+        };
+      }
+      return { kind: "custom", next: end13 };
+    }
+    if (t === 0x14) {
+      if (pos + 2 > u8.length) return { kind: "eof", next: u8.length };
+      var kType = u8[pos++], vType = u8[pos++];
+      var dp = readVarUInt(u8, pos);
+      var curD = dp[1];
+      for (var di = 0; di < dp[0] && di < 256 && curD < u8.length; di++) {
+        var kt = kType === 0 ? u8[curD++] : kType;
+        curD = decodeGp18Typed(u8, curD, kt, depth + 1).next;
+        var vt = vType === 0 ? u8[curD++] : vType;
+        curD = decodeGp18Typed(u8, curD, vt, depth + 1).next;
+      }
+      return { kind: "dict", next: curD };
+    }
+    if (t === 0x15) {
+      var hp = readVarUInt(u8, pos);
+      var curH = hp[1];
+      var entries = [];
+      for (var hi = 0; hi < hp[0] && hi < 256 && curH < u8.length; hi++) {
+        var hkt = u8[curH++];
+        var hkr = decodeGp18Typed(u8, curH, hkt, depth + 1);
+        curH = hkr.next;
+        if (curH >= u8.length) break;
+        var hvt = u8[curH++];
+        var hvr = decodeGp18Typed(u8, curH, hvt, depth + 1);
+        curH = hvr.next;
+        entries.push({ key: hkr.val, val: hvr });
+      }
+      return { kind: "table", val: entries, next: curH };
+    }
+    if (t === 0x17) {
+      var ap = readVarUInt(u8, pos);
+      var curA = ap[1];
+      var items = [];
+      for (var ai = 0; ai < ap[0] && ai < 256 && curA < u8.length; ai++) {
+        var ait = u8[curA++];
+        var air = decodeGp18Typed(u8, curA, ait, depth + 1);
+        curA = air.next;
+        items.push(air);
+      }
+      return { kind: "array", val: items, next: curA };
+    }
+    if (t >= 0x40 && t <= 0x7f) {
+      var elemT = t & 0x3f;
+      var tp = readVarUInt(u8, pos);
+      if (elemT === 0x03 || elemT === 0x0b) {
+        return { kind: "bytes", next: Math.min(u8.length, tp[1] + tp[0]) };
+      }
+      var curT = tp[1];
+      for (var ti = 0; ti < tp[0] && ti < 512 && curT < u8.length; ti++) {
+        curT = decodeGp18Typed(u8, curT, elemT, depth + 1).next;
+      }
+      return { kind: "typed-array", next: curT };
+    }
+    if (t >= 0x80) {
+      var codeSlim = t - 0x80;
+      var slp = readVarUInt(u8, pos);
+      var sendSlim = Math.min(u8.length, slp[1] + slp[0]);
+      if (codeSlim === 0x56 && slp[0] === 12 && sendSlim === slp[1] + 12) {
+        var dvSlim = new DataView(u8.buffer, u8.byteOffset + slp[1], 12);
+        return {
+          kind: "vec3",
+          x: dvSlim.getFloat32(0, false),
+          y: dvSlim.getFloat32(4, false),
+          z: dvSlim.getFloat32(8, false),
+          bytes: u8.slice(slp[1], sendSlim),
+          next: sendSlim
+        };
+      }
+      return { kind: "custom", next: sendSlim };
+    }
+    return { kind: "unknown", next: u8.length };
+  }
+
+  function updateTrackedSubPosition(vid, posObj) {
+    if (!vid || !posObj || !posObj.bytes || posObj.bytes.length !== 12) return;
+    if (!isReasonableCoord(posObj.x, posObj.y, posObj.z)) return;
+    var prev = STATE.playerSubPositions[vid];
+    var movedNow = prev ? (Math.hypot(posObj.x - prev.x, posObj.y - prev.y, posObj.z - prev.z) > 0.002) : false;
+    var everMoved = Boolean((prev && prev.everMoved) || movedNow);
+    var distOrigin = Math.hypot(posObj.x, posObj.y, posObj.z);
+    STATE.playerSubPositions[vid] = {
+      viewId: vid,
+      x: posObj.x,
+      y: posObj.y,
+      z: posObj.z,
+      bytes: posObj.bytes.slice(),
+      nonZero: distOrigin > 0.35,
+      everMoved: everMoved
+    };
+  }
+
+  function selectBestPlayerPosition() {
+    var keys = Object.keys(STATE.playerSubPositions);
+    if (!keys.length) return;
+    var best = null;
+    var bestScore = -1;
+    for (var i = 0; i < keys.length; i++) {
+      var entry = STATE.playerSubPositions[keys[i]];
+      if (!entry || !entry.bytes || entry.bytes.length !== 12) continue;
+      if (STATE.spawnedViewIds[entry.viewId]) continue;
+      var score = 0;
+      if (entry.everMoved) score += 100;
+      if (entry.nonZero) score += 50;
+      if (STATE.viewId && entry.viewId === STATE.viewId) score += 10;
+      else if (STATE.actorNr && entry.viewId === STATE.actorNr * 1000 + 2) score += 8;
+      if (score > bestScore) {
+        bestScore = score;
+        best = entry;
+      }
+    }
+    if (best) {
+      STATE.lastPosBytes = best.bytes.slice();
+      STATE.lastPosCoords = { x: best.x, y: best.y, z: best.z };
+    }
+  }
+
+  function inspectOutgoingRaiseEvent(u8) {
+    if (!u8 || u8.length < 8 || u8[0] !== 0xf3 || u8[1] !== 0x02 || u8[2] !== 0xfd) return;
+    var paramCount = u8[3];
+    var p = 4;
+    var eventCode = 0;
+    var dataVal = null;
+    for (var i = 0; i < paramCount && p + 1 < u8.length; i++) {
+      var pk = u8[p++], pt = u8[p++];
+      var pr = decodeGp18Typed(u8, p, pt, 0);
+      p = pr.next;
+      if (pk === 0xf4 && typeof pr.val === "number") eventCode = pr.val;
+      else if (pk === 0xf5) dataVal = pr;
+    }
+    if (!dataVal) return;
+
+    if (eventCode === 202 && dataVal.kind === "table" && Array.isArray(dataVal.val)) {
+      var prefabName = "", instVid = 0, instVec = null;
+      for (var ei = 0; ei < dataVal.val.length; ei++) {
+        var ent = dataVal.val[ei];
+        if (ent.key === 0 && typeof ent.val.val === "string") prefabName = ent.val.val;
+        else if (ent.key === 7 && typeof ent.val.val === "number") instVid = ent.val.val;
+        else if (ent.key === 1 && ent.val.kind === "vec3") instVec = ent.val;
+      }
+      if (prefabName.indexOf("PhotonVR/Player") !== -1) {
+        if (instVid > 0) STATE.viewId = instVid;
+        STATE.playerSpawned = true;
+        updateStatusUI();
+        if (instVec && instVid > 0) {
+          updateTrackedSubPosition(instVid, instVec);
+          selectBestPlayerPosition();
+        }
+        setTimeout(function() {
+          broadcastNetwork(STATE.name, STATE.color, true);
+        }, 450);
+      }
+      return;
+    }
+
+    if (eventCode === 200) {
+      STATE.playerSpawned = true;
+      return;
+    }
+
+    if (eventCode !== 201 && eventCode !== 206) return;
+    STATE.playerSpawned = true;
+
+    var batches = [];
+    if (dataVal.kind === "array" && Array.isArray(dataVal.val)) {
+      var items = dataVal.val;
+      if (items[0] && items[0].raw) STATE.serverTimeBytes = items[0].raw;
+      if (items.length > 2) {
+        if (items[2] && items[2].kind === "array") {
+          for (var bi = 2; bi < items.length; bi++) {
+            if (items[bi] && items[bi].kind === "array" && Array.isArray(items[bi].val)) {
+              batches.push(items[bi].val);
+            }
+          }
+        } else {
+          var curBatch = null;
+          for (var fi = 2; fi < items.length; fi++) {
+            var fit = items[fi];
+            if (fit.kind === "int" && typeof fit.val === "number" && fit.val >= 1000) {
+              curBatch = [fit];
+              batches.push(curBatch);
+            } else if (curBatch) {
+              curBatch.push(fit);
+            }
+          }
+        }
+      }
+    } else if (dataVal.kind === "table" && Array.isArray(dataVal.val)) {
+      for (var ti = 0; ti < dataVal.val.length; ti++) {
+        var tent = dataVal.val[ti];
+        if (tent.key === 0 && tent.val.raw) STATE.serverTimeBytes = tent.val.raw;
+        else if (typeof tent.key === "number" && tent.key >= 10 && tent.val.kind === "array" && Array.isArray(tent.val.val)) {
+          batches.push(tent.val.val);
+        }
+      }
+    }
+
+    for (var bIdx = 0; bIdx < batches.length; bIdx++) {
+      var batch = batches[bIdx];
+      if (!batch || batch.length < 2) continue;
+      var vid = batch[0] && batch[0].kind === "int" && typeof batch[0].val === "number" ? batch[0].val : 0;
+      if (vid <= 0 || STATE.spawnedViewIds[vid]) continue;
+      if (STATE.actorNr > 0) {
+        if (vid < STATE.actorNr * 1000 + 1 || vid >= STATE.actorNr * 1000 + 20) continue;
+      } else if (STATE.viewId > 0) {
+        if (vid < STATE.viewId || vid >= STATE.viewId + 20) continue;
+      }
+      for (var vi = 1; vi < batch.length; vi++) {
+        var cand = batch[vi];
+        if (cand && cand.kind === "vec3" && cand.bytes && isReasonableCoord(cand.x, cand.y, cand.z)) {
+          updateTrackedSubPosition(vid, cand);
+          break;
+        }
+      }
+    }
+    selectBestPlayerPosition();
+  }
+
   function buildPosBytesWithOffset() {
     if (STATE.lastPosBytes && STATE.lastPosBytes.length === 12) {
       var copy = STATE.lastPosBytes.slice();
-      if (STATE.spawnOffsetMode > 0) {
-        var dv = new DataView(copy.buffer, copy.byteOffset, 12);
-        var curY = dv.getFloat32(4, false);
-        dv.setFloat32(4, curY + (STATE.spawnOffsetMode === 2 ? 2.5 : 1.0), false);
+      var dv = new DataView(copy.buffer, copy.byteOffset, 12);
+      var curX = dv.getFloat32(0, false);
+      var curY = dv.getFloat32(4, false);
+      var curZ = dv.getFloat32(8, false);
+      if (isReasonableCoord(curX, curY, curZ)) {
+        if (STATE.spawnOffsetMode > 0) {
+          dv.setFloat32(4, curY + (STATE.spawnOffsetMode === 2 ? 2.5 : 1.0), false);
+        }
+        return Array.prototype.slice.call(copy);
       }
-      return Array.prototype.slice.call(copy);
     }
-    // Default Photon lobby height around (-5.4, -3.5, 2.6) or (0, 1.5, 0)
+    // Fallback lobby height if player position packet hasn't arrived yet
     var b = new ArrayBuffer(12);
     var v = new DataView(b);
     v.setFloat32(0, 0, false);
@@ -1098,6 +1709,7 @@ export function getLethalApeOwnerInjectScript(): string {
     }
     var newVid = STATE.actorNr * 1000 + (STATE.spawnOffset++);
     if (STATE.spawnOffset > 980) STATE.spawnOffset = 25;
+    STATE.spawnedViewIds[newVid] = true;
     var pkt = buildInstantiatePacket(prefabName, newVid);
     var localEv = buildLocalInstantiateEvent(STATE.actorNr, prefabName, newVid);
     STATE.gameSockets.forEach(function(ws) {
@@ -2345,45 +2957,7 @@ export function getLethalApeOwnerInjectScript(): string {
             }
             // Capture live ServerTimestamp + world position from PhotonVR/Player Event 202 or Event 201/206
             if (u8[2] === 0xfd) {
-              var s = new TextDecoder("latin1").decode(u8);
-              if (s.indexOf("PhotonVR/Player") !== -1) {
-                for (var j = 4; j < u8.length - 3; j++) {
-                  if (u8[j] === 0x03 && u8[j + 1] === 0x07 && (u8[j + 2] === 0x09 || u8[j + 2] === 0x0d || u8[j + 2] === 0x0b)) {
-                    var vid = readIntAt(u8, j + 2);
-                    if (vid > 0) {
-                      STATE.viewId = vid;
-                      STATE.playerSpawned = true;
-                      updateStatusUI();
-                      setTimeout(function() {
-                        broadcastNetwork(STATE.name, STATE.color, true);
-                      }, 450);
-                      break;
-                    }
-                  }
-                }
-                for (var sp = 4; sp <= u8.length - 16; sp++) {
-                  if (u8[sp] === 0x03 && u8[sp + 1] === 0x01 && u8[sp + 2] === 0xd6 && u8[sp + 3] === 0x0c) {
-                    STATE.lastPosBytes = u8.slice(sp + 4, sp + 16);
-                    break;
-                  }
-                }
-              } else if (u8.length > 10 && u8[7] === 0xf4 && u8[8] === 0x03 && (u8[9] === 0xc9 || u8[9] === 0xce || u8[9] === 0xc8)) {
-                STATE.playerSpawned = true;
-              }
-            }
-            if ((u8[2] === 0xc9 || u8[2] === 0xce || u8[2] === 0xfd) && u8.length > 20) {
-              for (var pIdx = 4; pIdx < u8.length - 2; pIdx++) {
-                if (u8[pIdx] === 0xf5 && u8[pIdx + 1] === 0x17 && u8[pIdx + 3] === 0x09 && pIdx + 4 < u8.length) {
-                  var pEnd = readVarUInt(u8, pIdx + 4)[1];
-                  if (pEnd > pIdx + 4 && pEnd <= u8.length) {
-                    STATE.serverTimeBytes = u8.slice(pIdx + 3, pEnd);
-                  }
-                }
-                if (u8[pIdx] === 0xd6 && u8[pIdx + 1] === 0x0c && pIdx + 14 <= u8.length) {
-                  STATE.lastPosBytes = u8.slice(pIdx + 2, pIdx + 14);
-                  break;
-                }
-              }
+              inspectOutgoingRaiseEvent(u8);
             }
           }
         }
@@ -2483,6 +3057,10 @@ export function getLethalApeOwnerInjectScript(): string {
         STATE.viewId = 0;
         STATE.masterClientId = 0;
         STATE.playerSpawned = false;
+        STATE.lastPosBytes = null;
+        STATE.lastPosCoords = null;
+        STATE.playerSubPositions = {};
+        STATE.spawnedViewIds = {};
         STATE.playersMap = {};
         STATE.playersOriginalMap = {};
         STATE.playerViewIds = {};

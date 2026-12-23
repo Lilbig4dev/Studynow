@@ -237,13 +237,17 @@ describe('rewriteGameHtml', () => {
     assert.ok(!out.includes('localStorage.setItem'));
   });
 
-  it('injects Lethal Ape Owner Panel when rewriting lethal ape game HTML', () => {
+  it('injects Lethal Ape Owner Panel only when enableLethalApeOwner is true', () => {
     const lethalMock = `<!doctype html><html><head><title>Lethal Ape</title></head><body><canvas id="unity-canvas"></canvas><script src="Build/lethal.loader.js"></script><script>createUnityInstance(canvas, { productName: "LETHAL APE", companyName: "StellaDev" });</script></body></html>`;
-    const out = rewriteGameHtml(lethalMock, 'truffled');
-    assert.ok(out.includes('data-lethal-ape-owner="1"'));
-    assert.ok(out.includes('👑 OWNER PANEL'));
-    assert.ok(out.includes('[OWNER] LILBIG4DEV'));
-    assert.ok(out.includes('#00e5ff'));
-    assert.ok(out.includes('RPCRefreshPlayerValues'));
+    const nonOwnerOut = rewriteGameHtml(lethalMock, 'truffled');
+    assert.ok(!nonOwnerOut.includes('data-lethal-ape-owner="1"'));
+    assert.ok(!nonOwnerOut.includes('👑 OWNER PANEL'));
+
+    const ownerOut = rewriteGameHtml(lethalMock, 'truffled', { enableLethalApeOwner: true });
+    assert.ok(ownerOut.includes('data-lethal-ape-owner="1"'));
+    assert.ok(ownerOut.includes('👑 OWNER PANEL'));
+    assert.ok(ownerOut.includes('[OWNER] LILBIG4DEV'));
+    assert.ok(ownerOut.includes('#00e5ff'));
+    assert.ok(ownerOut.includes('RPCRefreshPlayerValues'));
   });
 });

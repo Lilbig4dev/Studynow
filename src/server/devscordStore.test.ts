@@ -166,3 +166,53 @@ test('DevscordStore sanitizes channel names and blocks unsafe attachment URLs', 
     true
   );
 });
+
+test('DevscordStore locks announcements and rules channels to owner only and migrates legacy saved state', () => {
+  const { store, filePath, dir } = createTempStore();
+  try {
+    const owner = store.upsertUser({ userKey: 'name:lilbig4dev', username: 'LILBIG4DEV' });
+    const member = store.upsertUser({ userKey: 'name:player3', username: 'PlayerThree' });
+
+    const deniedAnn = store.sendMessage(member.userKey, 'ch-announcements', { content: 'Hey!' });
+    assert.equal(deniedAnn.ok, false);
+
+    const deniedRules = store.sendMessage(member.userKey, 'ch-rules', { content: 'Breaking rules' });
+    assert.equal(deniedRules.ok, false);
+
+    const allowedAnn = store.sendMessage(owner.userKey, 'ch-announcements', { content: 'Official update!' });
+    assert.equal(allowedAnn.ok, true);
+
+    const allowedRules = store.sendMessage(owner.userKey, 'ch-rules', { content: 'Rule 1: Be nice.' });
+    assert.equal(allowedRules.ok, true);
+
+    // Non-owner cannot claim owner via allowOwnerElevation: false
+    const spoofed = store.upsertUser({
+      userKey: 'guest:abc123',
+      username: 'LILBIG4DEV',
+      allowOwnerElevation: false,
+    });
+    assert.equal(spoofed.isOwner, false);
+    const spoofedAnn = store.sendMessage(spoofed.userKey, 'ch-announcements', { content: 'Spoofed' });
+    assert.equal(spoofedAnn.ok, false);
+
+    // Simulate legacy saved JSON without locked flags on announcements/rules
+    store.flushSync();
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    for (const ch of raw.servers[0].channels) {
+      delete ch.locked;
+    }
+    fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const migrated = new DevscordStore(filePath);
+    const migratedDenied = migrated.sendMessage(member.userKey, 'ch-announcements', { content: 'Test' });
+    assert.equal(migratedDenied.ok, false);
+
+    // Owner can unlock and re-lock a channel
+    const unlocked = migrated.updateChannel(owner.userKey, 'srv-studymath', 'ch-announcements', { locked: false });
+    assert.equal(unlocked.ok, true);
+    const nowAllowed = migrated.sendMessage(member.userKey, 'ch-announcements', { content: 'Unlocked reply' });
+    assert.equal(nowAllowed.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
