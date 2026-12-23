@@ -515,8 +515,20 @@ export function dispatchIframeKey(
     const ctrlKey = mods.has('ControlLeft') || mods.has('ControlRight') || binding.code === 'ControlLeft';
     const altKey = mods.has('AltLeft') || mods.has('AltRight') || binding.code === 'AltLeft';
 
-    if (pressed && target.el.tagName === 'CANVAS' && !target.el.hasAttribute('tabindex')) {
-      target.el.setAttribute('tabindex', '-1');
+    if (pressed) {
+      if (target.el.tagName === 'CANVAS' && !target.el.hasAttribute('tabindex')) {
+        target.el.setAttribute('tabindex', '-1');
+      }
+      if (!target.doc.hasFocus()) {
+        try {
+          target.win.focus();
+          if (typeof target.el.focus === 'function') {
+            target.el.focus({ preventScroll: true });
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
 
     const EventCtor = (target.win as Window & { KeyboardEvent: typeof KeyboardEvent }).KeyboardEvent || KeyboardEvent;

@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import {
   isLethalApeGame,
   buildPhotonV18SetPropertiesPacket,
+  buildPhotonV18LocalPropertiesChangedEvent,
+  patchPhotonV18JoinRoomPacket,
   buildPhotonV18RefreshRpcPacket,
+  buildPhotonV18SetMasterClientPacket,
+  buildPhotonV18InstantiatePacket,
+  buildPhotonV18LocalInstantiateEvent,
   buildPhotonSetPropertiesPacket,
   buildPhotonChangeColourRpcPacket,
   injectLethalApeOwnerPanel,
+  getLethalApeOwnerInjectScript,
   OWNER_DEFAULT_YELLOW_NAME,
   OWNER_DEFAULT_BLUE_NAME,
   OWNER_BRIGHT_BLUE_RGB,
@@ -41,7 +47,7 @@ describe('lethalApeOwnerEngine', () => {
   });
 
   describe('buildPhotonV18SetPropertiesPacket', () => {
-    it('generates valid GpBinaryV18 Op 252 (SetProperties) packet with PlayerName, Colour JSON, ActorNr, and Broadcast=true', () => {
+    it('generates valid GpBinaryV18 Op 252 (SetProperties) packet with PlayerName, HDR Colour JSON (0..20), ActorNr, and Broadcast=true', () => {
       const pkt = buildPhotonV18SetPropertiesPacket(6, OWNER_DEFAULT_YELLOW_NAME, OWNER_BRIGHT_BLUE_RGB);
       assert.ok(pkt instanceof Uint8Array);
       assert.equal(pkt[0], 0xf3); // Magic
@@ -55,7 +61,7 @@ describe('lethalApeOwnerEngine', () => {
       const ascii = Buffer.from(pkt).toString('utf8');
       assert.ok(ascii.includes(OWNER_DEFAULT_YELLOW_NAME));
       assert.ok(ascii.includes('Colour'));
-      assert.ok(ascii.includes('"r":0,"g":0.9,"b":1,"a":1'));
+      assert.ok(ascii.includes('"r":0,"g":16,"b":20,"a":1'));
 
       // Trailing ActorNr = 6 (0xFE 0x0B 0x06) and Broadcast = true (0xFA 0x1C)
       assert.equal(pkt[pkt.length - 5], 0xfe);
@@ -63,6 +69,32 @@ describe('lethalApeOwnerEngine', () => {
       assert.equal(pkt[pkt.length - 3], 6);
       assert.equal(pkt[pkt.length - 2], 0xfa);
       assert.equal(pkt[pkt.length - 1], 0x1c);
+    });
+
+    it('builds local Event 253 (PropertiesChanged) packet and patches Op 226 JoinRoom packet in-flight', () => {
+      const ev = buildPhotonV18LocalPropertiesChangedEvent(21, OWNER_DEFAULT_BLUE_NAME, { r: 20, g: 20, b: 20 });
+      assert.equal(ev[0], 0xf3);
+      assert.equal(ev[1], 0x04);
+      assert.equal(ev[2], 0xfd);
+      const evAscii = Buffer.from(ev).toString('utf8');
+      assert.ok(evAscii.includes(OWNER_DEFAULT_BLUE_NAME));
+      assert.ok(evAscii.includes('"r":20,"g":20,"b":20,"a":1'));
+
+      // Real Op 226 layout: Colour + Cosmetics + 0x03 0xFF Primate7301 + Broadcast
+      const rawJoin = Uint8Array.from(
+        Buffer.from(
+          'f302e203ff07053633383935f915030706436f6c6f757207097b2272223a307d0709436f736d65746963731407070003ff070b5072696d61746537333031fa1c',
+          'hex'
+        )
+      );
+      const patchedJoin = patchPhotonV18JoinRoomPacket(rawJoin, OWNER_DEFAULT_YELLOW_NAME, OWNER_BRIGHT_BLUE_RGB);
+      const joinAscii = Buffer.from(patchedJoin).toString('utf8');
+      assert.ok(!joinAscii.includes('Primate7301'));
+      assert.ok(joinAscii.includes(OWNER_DEFAULT_YELLOW_NAME));
+      assert.ok(joinAscii.includes('"r":0,"g":16,"b":20,"a":1'));
+      assert.ok(joinAscii.includes('Cosmetics'));
+      assert.equal(patchedJoin[patchedJoin.length - 2], 0xfa);
+      assert.equal(patchedJoin[patchedJoin.length - 1], 0x1c);
     });
   });
 
@@ -90,6 +122,14 @@ describe('lethalApeOwnerEngine', () => {
 
       const ascii = Buffer.from(pkt).toString('utf8');
       assert.ok(ascii.includes('RPCRefreshPlayerValues'));
+    });
+
+    it('generates valid GpBinaryV18 Op 252 (SetProperties) setting Room MasterClientId (0xF8) with Broadcast=true', () => {
+      const pkt = buildPhotonV18SetMasterClientPacket(7);
+      assert.deepEqual(
+        Array.from(pkt),
+        [0xf3, 0x02, 0xfc, 0x02, 0xfb, 0x15, 0x01, 0x03, 0xf8, 0x0b, 7, 0xfa, 0x1c]
+      );
     });
   });
 
@@ -139,6 +179,92 @@ describe('lethalApeOwnerEngine', () => {
       const firstClose = wrapped.indexOf('</script>', bridgeStart);
       assert.ok(firstClose > bridgeStart);
       assert.ok(wrapped.slice(bridgeStart, firstClose).includes('__injectLethalApe'));
+    });
+
+    it('excludes Photon Voice socket, ports guy.cs GUI with HDR 0..20, Spawn Mods (Event 202 Vector3/Quaternion), Camera POVS, Sounds, and parses cleanly', () => {
+      const inst = buildPhotonV18InstantiatePacket('ApeRagdoll', 6020, 12345, { x: -5.4, y: -3.5, z: 2.6 });
+      assert.equal(inst[0], 0xf3);
+      assert.equal(inst[1], 0x02);
+      assert.equal(inst[2], 0xfd);
+      assert.ok(Buffer.from(inst).includes(Buffer.from([0x03, 0x01, 0xd6, 0x0c])));
+      assert.ok(Buffer.from(inst).includes(Buffer.from([0x03, 0x02, 0xd1, 0x10])));
+      assert.ok(Buffer.from(inst).includes(Buffer.from([0x03, 0x06, 0x09])));
+      assert.ok(Buffer.from(inst).includes(Buffer.from([0x03, 0x07])));
+      assert.ok(Buffer.from(inst).toString('utf8').includes('ApeRagdoll'));
+
+      const localEv = buildPhotonV18LocalInstantiateEvent(6, 'ApeRagdoll', 6025, 12345, { x: -5.4, y: -3.5, z: 2.6 });
+      assert.equal(localEv[0], 0xf3);
+      assert.equal(localEv[1], 0x04);
+      assert.equal(localEv[2], 0xca);
+      assert.equal(localEv[localEv.length - 3], 0xfe);
+      assert.equal(localEv[localEv.length - 2], 0x0b);
+      assert.equal(localEv[localEv.length - 1], 6);
+
+      const script = getLethalApeOwnerInjectScript();
+      assert.ok(script.includes('c19bea13-eecb-4c2f-b1e8-989d06cf11ee'));
+      assert.ok(script.includes('urlLower.indexOf("/game") !== -1'));
+      assert.ok(!script.includes('//game'));
+      assert.ok(!script.includes('Primated+'));
+      assert.ok(!script.includes('dispatchSyntheticLocalEvent'));
+      assert.ok(script.includes('playerSpawned'));
+      assert.ok(script.includes('navigator.mediaDevices.getUserMedia'));
+      assert.ok(script.includes('exitPointerLock'));
+      assert.ok(script.includes('Name Mods'));
+      assert.ok(script.includes('Color Mods'));
+      assert.ok(script.includes('Spawn Mods'));
+      assert.ok(script.includes('At Player'));
+      assert.ok(script.includes('In Front (+1y)'));
+      assert.ok(script.includes('Above (+2.5y)'));
+      assert.ok(script.includes('Camera POVS'));
+      assert.ok(script.includes('Third-Person Follow POV'));
+      assert.ok(script.includes('Disable VoiceClip'));
+      assert.ok(script.includes('Vine Boom'));
+      assert.ok(script.includes('Bruh'));
+      assert.ok(script.includes('Reverb Fart'));
+      assert.ok(script.includes('lao_soundboard_db'));
+      assert.ok(script.includes('addCustomClipData'));
+      assert.ok(script.includes('createPitchShifterNode'));
+      assert.ok(script.includes('chipmunk'));
+      assert.ok(script.includes('monster'));
+      assert.ok(script.includes('robot'));
+      assert.ok(script.includes('alien'));
+      assert.ok(script.includes('radio'));
+      assert.ok(script.includes('echo'));
+      assert.ok(script.includes('reverb'));
+      assert.ok(script.includes('bass'));
+      assert.ok(script.includes('monitorVoice'));
+      assert.ok(script.includes('monitorSounds'));
+      assert.ok(script.includes('audioLevel'));
+      assert.ok(script.includes('set-all-names'));
+      assert.ok(script.includes('set-all-colors'));
+      assert.ok(script.includes('reset-all-names'));
+      assert.ok(script.includes('reset-all-colors'));
+      assert.ok(script.includes('patchIncomingPropertiesPacket'));
+      assert.ok(script.includes('buildSetPropertiesPartialPacket'));
+      assert.ok(script.includes('buildLocalRefreshRpcEvent'));
+      assert.ok(script.includes('lastAllPlayersServerStatus'));
+      assert.ok(script.includes('set-master-client'));
+      assert.ok(script.includes('Set Master Client (Me)'));
+      assert.ok(script.includes('applyEffectsToAll'));
+      assert.ok(script.includes('__lao_page_4'));
+      assert.ok(script.includes('Filler'));
+      assert.ok(script.includes('Enable RGB Name'));
+      assert.ok(script.includes('Enable Name Lag'));
+      assert.ok(script.includes('TungySahur'));
+      assert.ok(script.includes('max="20"'));
+      assert.ok(script.includes('ApeRagdoll'));
+      assert.ok(script.includes('activeMediaEl'));
+      assert.ok(script.includes('.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm,audio/*'));
+      assert.ok(script.includes('playWithMediaElementFallback'));
+      assert.ok(!script.includes('spawnAiBot'));
+      assert.ok(!script.includes('__lao_page_7'));
+      assert.ok(!script.includes('__lao_bot_canvas'));
+      assert.ok(!script.includes('AI Bots (Learning)'));
+      assert.ok(!script.includes('__lao_qbrain_v1'));
+
+      const jsStart = script.indexOf('<script data-lethal-ape-owner="1">') + '<script data-lethal-ape-owner="1">'.length;
+      const jsEnd = script.lastIndexOf('</script>');
+      assert.doesNotThrow(() => new Function(script.slice(jsStart, jsEnd)));
     });
   });
 });
