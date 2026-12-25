@@ -90,6 +90,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
 
   const { profile, authHeaders } = useProfile();
   const [lethalOwnerTicket, setLethalOwnerTicket] = useState<string | null>(null);
+  const [lillaOwnerTicket, setLillaOwnerTicket] = useState<string | null>(null);
   const [ticketReady, setTicketReady] = useState(false);
 
   const isLethalApe = Boolean(
@@ -99,11 +100,16 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
         /lethal\s*ape/i.test(item.title))
   );
   const isLethalApeOwner = Boolean(isLethalApe && profile.isOwner);
+  const isLilla = Boolean(item && (item.id === 'lilla' || item.sources.some((s) => s.s === 'lilla')));
+  const isLillaOwner = Boolean(isLilla && profile.isOwner);
 
   useEffect(() => {
-    if (!isLethalApeOwner) {
+    const needsLethalTicket = isLethalApeOwner;
+    const needsLillaTicket = isLillaOwner;
+    if (!needsLethalTicket && !needsLillaTicket) {
       setOwnerModalOpen(false);
       setLethalOwnerTicket(null);
+      setLillaOwnerTicket(null);
       setTicketReady(true);
       return;
     }
@@ -112,7 +118,8 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
     const fallbackTimer = window.setTimeout(() => {
       if (!cancelled) setTicketReady(true);
     }, 800);
-    fetch('/api/lethal-ape/owner-ticket', {
+    const endpoint = needsLillaTicket ? '/api/lilla/owner-ticket' : '/api/lethal-ape/owner-ticket';
+    fetch(endpoint, {
       method: 'POST',
       credentials: 'include',
       headers: {
@@ -124,20 +131,28 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
       .then((data: { ticket?: string } | null) => {
         if (cancelled) return;
         window.clearTimeout(fallbackTimer);
-        setLethalOwnerTicket(typeof data?.ticket === 'string' && data.ticket ? data.ticket : null);
+        const tk = typeof data?.ticket === 'string' && data.ticket ? data.ticket : null;
+        if (needsLillaTicket) {
+          setLillaOwnerTicket(tk);
+          setLethalOwnerTicket(null);
+        } else {
+          setLethalOwnerTicket(tk);
+          setLillaOwnerTicket(null);
+        }
         setTicketReady(true);
       })
       .catch(() => {
         if (cancelled) return;
         window.clearTimeout(fallbackTimer);
         setLethalOwnerTicket(null);
+        setLillaOwnerTicket(null);
         setTicketReady(true);
       });
     return () => {
       cancelled = true;
       window.clearTimeout(fallbackTimer);
     };
-  }, [isLethalApeOwner, item?.id, sourceIndex, authHeaders]);
+  }, [isLethalApeOwner, isLillaOwner, item?.id, sourceIndex, authHeaders]);
 
   // Lock background page scrolling while game modal is open
   useEffect(() => {
@@ -258,10 +273,12 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
     source: activeSource.s,
   });
   const hostUrl = buildGameHostUrl(activeSource.s, activeSource.p);
-  const signedHostUrl =
-    isLethalApeOwner && lethalOwnerTicket
-      ? `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_lao=${encodeURIComponent(lethalOwnerTicket)}`
-      : hostUrl;
+  let signedHostUrl = hostUrl;
+  if (isLethalApeOwner && lethalOwnerTicket) {
+    signedHostUrl = `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_lao=${encodeURIComponent(lethalOwnerTicket)}`;
+  } else if (isLillaOwner && lillaOwnerTicket) {
+    signedHostUrl = `${hostUrl}${hostUrl.includes('?') ? '&' : '?'}_llo=${encodeURIComponent(lillaOwnerTicket)}`;
+  }
   const frameSrc =
     reloadNonce > 0
       ? `${signedHostUrl}${signedHostUrl.includes('?') ? '&' : '?'}_r=${reloadNonce}`
@@ -370,7 +387,7 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-white truncate">{item.title}</h2>
               <p className="text-[11px] text-slate-400 truncate">
-                {item.cat} · Imported from {activeSource.l}
+                {isLilla ? `${item.cat} · By LILBIG4DEV STUDIOS` : `${item.cat} · Imported from ${activeSource.l}`}
               </p>
             </div>
           </div>
@@ -529,10 +546,16 @@ export const GamePlayerModal: React.FC<GamePlayerModalProps> = ({
           </div>
         )}
 
-        {(!isLethalApeOwner || ticketReady) && (
+        {((!isLethalApeOwner && !isLillaOwner) || ticketReady) && (
           <iframe
             ref={iframeRef}
-            key={`${item.id}-${sourceIndex}-${reloadNonce}-${isLethalApeOwner ? lethalOwnerTicket || 'no-ticket' : 'user'}`}
+            key={`${item.id}-${sourceIndex}-${reloadNonce}-${
+              isLillaOwner
+                ? lillaOwnerTicket || 'no-lilla-ticket'
+                : isLethalApeOwner
+                ? lethalOwnerTicket || 'no-ticket'
+                : 'user'
+            }`}
             src={frameSrc}
             title={item.title}
             onLoad={() => {

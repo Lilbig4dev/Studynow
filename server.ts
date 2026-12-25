@@ -29,6 +29,8 @@ import {
 import { attachDevscordWebSocketServer } from './src/server/devscordWsServer.ts';
 import { AuthStore, type AuthUser } from './src/server/authStore.ts';
 import { attachPresenceWebSocketServer } from './src/server/presenceWsServer.ts';
+import { attachLillaWebSocketServer } from './src/server/lillaWsServer.ts';
+import { fetchBlueifyLyrics, type BlueifyLyricsPayload } from './src/server/blueifyLyrics.ts';
 import {
   buildUpstreamActionParams,
   decodeSoundboardCursor,
@@ -484,6 +486,7 @@ async function startServer() {
   const SESSION_COOKIE = 'studymath_session';
   const devscordWs = attachDevscordWebSocketServer(httpServer, undefined, authStore, SESSION_COOKIE);
   const presenceWs = attachPresenceWebSocketServer(httpServer, authStore, SESSION_COOKIE);
+  attachLillaWebSocketServer(httpServer, authStore, SESSION_COOKIE);
   const soundboardStore = new SoundboardStore();
   const soundboardWs = attachSoundboardWebSocketServer(httpServer);
   attachFrogWispBridge(httpServer);
@@ -801,6 +804,22 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/lilla/owner-ticket',
+    noStorePrivate,
+    requireCsrf,
+    requireOwner,
+    (req, res) => {
+      const user = (req as express.Request & { authUser?: AuthUser }).authUser;
+      const ticket = user ? authStore.issueScopedTicket('lilla-owner', user.userKey) : null;
+      if (!ticket) {
+        res.status(403).json({ error: 'Owner access required.' });
+        return;
+      }
+      res.json({ ticket });
+    }
+  );
+
   // Warm/restore catalog files and js-dos v8 engine assets automatically on startup
   void ensureCatalogFiles().catch((err) => {
     console.error('Startup catalog import error:', err);
@@ -970,6 +989,250 @@ async function startServer() {
       clearTimeout(connectTimer);
       res.status(502).send('Error proxying now.gg asset');
     }
+  });
+
+  // Serve locally archived Lilla (Gilla WebXR Revived) game with strict path-traversal protection,
+  // automatic local disk archival for /host/lilla/assets/*, and owner-only mod menu gating
+  const lillaPublicDir = path.resolve(__dirname, 'public', 'games', 'lilla');
+  const lillaDiskAssetCache = path.resolve(os.tmpdir(), 'lilla-asset-cache');
+  const LILLA_MEM_MAX_BYTES = 96 * 1024 * 1024;
+  const lillaMemCache = new Map<string, { buf: Buffer; ct: string }>();
+  let lillaMemBytes = 0;
+  const lillaInFlight = new Map<string, Promise<{ status: number; buf: Buffer; ct: string; contentRange?: string } | null>>();
+
+  const putLillaMem = (key: string, buf: Buffer, ct: string) => {
+    if (buf.byteLength === 0 || buf.byteLength > 24 * 1024 * 1024) return;
+    const prev = lillaMemCache.get(key);
+    if (prev) {
+      lillaMemBytes -= prev.buf.byteLength;
+      lillaMemCache.delete(key);
+    }
+    while (lillaMemBytes + buf.byteLength > LILLA_MEM_MAX_BYTES && lillaMemCache.size > 0) {
+      const oldestKey = lillaMemCache.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = lillaMemCache.get(oldestKey);
+      lillaMemCache.delete(oldestKey);
+      if (oldest) lillaMemBytes -= oldest.buf.byteLength;
+    }
+    lillaMemCache.set(key, { buf, ct });
+    lillaMemBytes += buf.byteLength;
+  };
+
+  app.get('/api/save', noStorePrivate, (req, res) => {
+    const authed = getAuthedUser(req);
+    res.json({ id: authed ? 1 : 0, data: {} });
+  });
+
+  app.get(['/host/lilla', '/host/lilla/*'], async (req, res) => {
+    let rawRelPath = '';
+    try {
+      rawRelPath = decodeURIComponent((req.path.slice('/host/lilla'.length) || '/index.html').split('?')[0]);
+    } catch {
+      res.status(400).send('Invalid asset path');
+      return;
+    }
+    if (rawRelPath.includes('\0') || rawRelPath.includes('..') || rawRelPath.includes('\\')) {
+      res.status(400).send('Invalid asset path');
+      return;
+    }
+    const cleanRel = rawRelPath === '/' || rawRelPath === '' ? 'index.html' : rawRelPath.replace(/^\/+/, '');
+    if (cleanRel === 'sw.js') {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.send(
+        "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',e=>{e.waitUntil((async()=>{try{const ks=await caches.keys();await Promise.all(ks.map(k=>caches.delete(k)));}catch{}try{await self.registration.unregister();}catch{}try{const cs=await self.clients.matchAll();cs.forEach(c=>c.navigate&&c.navigate(c.url));}catch{}})());});"
+      );
+      return;
+    }
+    const resolved = path.resolve(lillaPublicDir, cleanRel);
+    if (resolved !== lillaPublicDir && !resolved.startsWith(lillaPublicDir + path.sep)) {
+      res.status(403).send('Forbidden');
+      return;
+    }
+
+    const mimeByExt: Record<string, string> = {
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.svg': 'image/svg+xml; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.ogg': 'audio/ogg',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.glb': 'model/gltf-binary',
+      '.gltf': 'model/gltf+json',
+      '.obj': 'text/plain; charset=utf-8',
+      '.bin': 'application/octet-stream',
+      '.col': 'application/octet-stream',
+      '.gz': 'application/gzip',
+      '.mp4': 'video/mp4',
+      '.webmanifest': 'application/manifest+json',
+      '.woff2': 'font/woff2',
+      '.ico': 'image/x-icon',
+      '.wasm': 'application/wasm',
+    };
+
+    const cachedTmpPath = path.resolve(lillaDiskAssetCache, cleanRel);
+    const localFile =
+      fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()
+        ? resolved
+        : cachedTmpPath.startsWith(lillaDiskAssetCache + path.sep) &&
+          fs.existsSync(cachedTmpPath) &&
+          !fs.statSync(cachedTmpPath).isDirectory()
+        ? cachedTmpPath
+        : null;
+
+    if (localFile) {
+      const ext = path.extname(localFile).toLowerCase();
+      if (ext === '.html' || ext === '.htm') {
+        let html = fs.readFileSync(localFile, 'utf8');
+        const lloTicket = typeof req.query._llo === 'string' ? req.query._llo : '';
+        const authedOwner = getAuthedUser(req);
+        const ticketUserKey = lloTicket ? authStore.verifyScopedTicket('lilla-owner', lloTicket) : null;
+        const isLillaOwnerAuthed = Boolean(authedOwner?.isOwner || ticketUserKey);
+
+        if (isLillaOwnerAuthed) {
+          const effectiveTicket =
+            lloTicket && ticketUserKey
+              ? lloTicket
+              : authedOwner
+              ? authStore.issueScopedTicket('lilla-owner', authedOwner.userKey) || ''
+              : '';
+          const ownerScript = `<script data-lilla-owner="1">window.__LILLA_OWNER__=${JSON.stringify({
+            isOwner: true,
+            ticket: effectiveTicket,
+          })};</script>`;
+          html = html.includes('</head>') ? html.replace('</head>', `${ownerScript}</head>`) : `${ownerScript}${html}`;
+        }
+
+        res.status(200);
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+        res.setHeader('CDN-Cache-Control', 'no-store');
+        res.setHeader('Vary', 'Cookie');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.send(html);
+        return;
+      }
+
+      res.setHeader('Content-Type', mimeByExt[ext] || 'application/octet-stream');
+      res.setHeader('Cache-Control', ext === '.js' || ext === '.svg' ? 'public, max-age=86400' : 'public, max-age=3600');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.sendFile(localFile);
+      return;
+    }
+
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+    if (!rangeHeader) {
+      const memHit = lillaMemCache.get(cleanRel);
+      if (memHit) {
+        res.status(200);
+        res.setHeader('Content-Type', memHit.ct);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.send(memHit.buf);
+        return;
+      }
+    }
+
+    // Fetch & archive real Gilla WebXR assets on demand under /host/lilla/assets/*
+    if (cleanRel.startsWith('assets/')) {
+      const encodedPath = cleanRel
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      const cfUrl = `https://gilla-webxr.pages.dev/${encodedPath}`;
+      const wbUrl = `http://web.archive.org/web/20261211025857id_/https://gilla-webxr.pages.dev/${encodedPath}`;
+
+      const fetchUpstream = async (): Promise<{ status: number; buf: Buffer; ct: string; contentRange?: string } | null> => {
+        const reqHeaders: Record<string, string> = { 'User-Agent': UA, Accept: '*/*' };
+        if (rangeHeader) reqHeaders.Range = rangeHeader;
+        const ext = path.extname(cleanRel).toLowerCase();
+
+        // Try live Cloudflare Pages origin up to 3 times with short backoff before falling back to Wayback
+        const attempts: Array<{ url: string; timeoutMs: number }> = [
+          { url: cfUrl, timeoutMs: 12000 },
+          { url: cfUrl, timeoutMs: 12000 },
+          { url: cfUrl, timeoutMs: 14000 },
+          { url: wbUrl, timeoutMs: 5000 },
+        ];
+
+        for (let idx = 0; idx < attempts.length; idx++) {
+          const { url, timeoutMs } = attempts[idx];
+          try {
+            const upstream = await fetch(url, {
+              headers: reqHeaders,
+              redirect: 'follow',
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+            const rawCt = (upstream.headers.get('content-type') || '').toLowerCase();
+            // Cloudflare Pages returns index.html with 200 text/html for missing assets
+            if (!upstream.ok || (ext !== '.html' && ext !== '.htm' && rawCt.includes('text/html'))) {
+              if ((upstream.status === 404 || rawCt.includes('text/html')) && idx === 0) {
+                idx = attempts.length - 2;
+              }
+              continue;
+            }
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            const ct = mimeByExt[ext] || upstream.headers.get('content-type') || 'application/octet-stream';
+            const contentRange = upstream.headers.get('content-range') || undefined;
+
+            if (upstream.status === 200 && !rangeHeader && buf.byteLength > 0 && buf.byteLength <= 25 * 1024 * 1024) {
+              putLillaMem(cleanRel, buf, ct);
+              if (cachedTmpPath.startsWith(lillaDiskAssetCache + path.sep)) {
+                void fs.promises
+                  .mkdir(path.dirname(cachedTmpPath), { recursive: true })
+                  .then(() => fs.promises.writeFile(cachedTmpPath, buf))
+                  .catch(() => {});
+              }
+            }
+            return { status: upstream.status, buf, ct, contentRange };
+          } catch {
+            if (idx < attempts.length - 1) {
+              await new Promise((r) => setTimeout(r, 120 + idx * 80));
+            }
+          }
+        }
+        return null;
+      };
+
+      let result: { status: number; buf: Buffer; ct: string; contentRange?: string } | null = null;
+      if (!rangeHeader) {
+        let inflight = lillaInFlight.get(cleanRel);
+        if (!inflight) {
+          inflight = fetchUpstream().finally(() => {
+            lillaInFlight.delete(cleanRel);
+          });
+          lillaInFlight.set(cleanRel, inflight);
+        }
+        result = await inflight;
+      } else {
+        result = await fetchUpstream();
+      }
+
+      if (result) {
+        res.status(result.status);
+        res.setHeader('Content-Type', result.ct);
+        if (result.contentRange) res.setHeader('Content-Range', result.contentRange);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+        res.send(result.buf);
+        return;
+      }
+
+      res.status(502).send('Upstream asset temporarily unavailable');
+      return;
+    }
+
+    res.status(404).send('Not found');
   });
 
   app.get('/host/:source/*', async (req, res) => {
@@ -2339,7 +2602,7 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 3E. BLUEIFY MUSIC ENDPOINTS (own server YouTube Music + LRCLIB synced lyrics)
   // ---------------------------------------------------------------------------
-  const blueifyLyricsCache = new Map<string, { at: number; data: unknown }>();
+  const blueifyLyricsCache = new Map<string, { at: number; data: BlueifyLyricsPayload }>();
   const BLUEIFY_HOME_QUERIES = [
     { section: 'Popular Songs', query: 'top hit songs 2025 official audio' },
     { section: 'New Releases', query: 'new music releases official audio' },
@@ -2728,7 +2991,9 @@ async function startServer() {
     }
   });
 
-  app.get('/api/blueify/lyrics', async (req, res) => {
+  app.get('/api/blueify/lyrics/:cacheKey?', async (req, res) => {
+    setNoCdnCacheHeaders(res);
+    res.setHeader('Vary', '*');
     const artist = String(req.query.artist || '').trim().slice(0, 100);
     const title = String(req.query.title || '').trim().slice(0, 120);
     const reqDuration = Number(req.query.duration || 0);
@@ -2739,71 +3004,19 @@ async function startServer() {
     const durBucket = Number.isFinite(reqDuration) && reqDuration > 0 ? Math.round(reqDuration) : 0;
     const cacheKey = `${artist.toLowerCase()}::${title.toLowerCase()}::${durBucket}`;
     const cached = blueifyLyricsCache.get(cacheKey);
-    if (cached && Date.now() - cached.at < 60 * 60 * 1000) {
+    const hasHitContent = Boolean(cached?.data?.syncedLyrics || cached?.data?.plainLyrics);
+    const maxAgeMs = hasHitContent ? 60 * 60 * 1000 : 90 * 1000;
+    if (cached && Date.now() - cached.at < maxAgeMs) {
       res.json(cached.data);
       return;
     }
     try {
-      const params = new URLSearchParams({ track_name: title });
-      if (artist) params.set('artist_name', artist);
-      if (durBucket > 0) params.set('duration', String(durBucket));
-      const exactRes = await fetch(`https://lrclib.net/api/get?${params.toString()}`, {
-        headers: { 'User-Agent': 'StudyMathBlueify/1.0' },
-        signal: AbortSignal.timeout(7000),
-      });
-      let payload = {
-        syncedLyrics: null as string | null,
-        plainLyrics: null as string | null,
-        duration: null as number | null,
-      };
-      if (exactRes.ok) {
-        const d = (await exactRes.json()) as {
-          syncedLyrics?: string | null;
-          plainLyrics?: string | null;
-          duration?: number | null;
-        };
-        payload = {
-          syncedLyrics: d.syncedLyrics || null,
-          plainLyrics: d.plainLyrics || null,
-          duration: typeof d.duration === 'number' ? d.duration : null,
-        };
-      } else {
-        const sq = encodeURIComponent(`${artist} ${title}`.trim());
-        const searchRes = await fetch(`https://lrclib.net/api/search?q=${sq}`, {
-          headers: { 'User-Agent': 'StudyMathBlueify/1.0' },
-          signal: AbortSignal.timeout(7000),
-        });
-        if (searchRes.ok) {
-          const arr = (await searchRes.json()) as Array<{
-            syncedLyrics?: string | null;
-            plainLyrics?: string | null;
-            duration?: number | null;
-          }>;
-          const syncedHits = arr.filter((x) => Boolean(x.syncedLyrics));
-          const pool = syncedHits.length > 0 ? syncedHits : arr;
-          let hit = pool[0];
-          if (durBucket > 0 && pool.length > 1) {
-            hit = [...pool].sort((a, b) => {
-              const da = typeof a.duration === 'number' ? Math.abs(a.duration - durBucket) : 9999;
-              const db = typeof b.duration === 'number' ? Math.abs(b.duration - durBucket) : 9999;
-              return da - db;
-            })[0];
-          }
-          if (hit) {
-            payload = {
-              syncedLyrics: hit.syncedLyrics || null,
-              plainLyrics: hit.plainLyrics || null,
-              duration: typeof hit.duration === 'number' ? hit.duration : null,
-            };
-          }
-        }
-      }
+      const payload = await fetchBlueifyLyrics(artist, title, durBucket);
       if (blueifyLyricsCache.size > 300) {
         const firstKey = blueifyLyricsCache.keys().next().value;
         if (firstKey) blueifyLyricsCache.delete(firstKey);
       }
       blueifyLyricsCache.set(cacheKey, { at: Date.now(), data: payload });
-      setNoCdnCacheHeaders(res);
       res.json(payload);
     } catch {
       res.json({ syncedLyrics: null, plainLyrics: null, duration: null });

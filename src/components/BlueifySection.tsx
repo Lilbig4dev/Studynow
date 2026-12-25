@@ -274,10 +274,14 @@ export const BlueifySection: React.FC = () => {
     setPlainLyrics(null);
     setLyricsDuration(null);
     const durParam = currentTrack.durationSec > 0 ? `&duration=${Math.round(currentTrack.durationSec)}` : '';
+    const pathKey = encodeURIComponent(
+      (currentTrack.id || `${currentTrack.artist}-${currentTrack.title}`).slice(0, 80)
+    );
     fetch(
-      `/api/blueify/lyrics?artist=${encodeURIComponent(currentTrack.artist)}&title=${encodeURIComponent(
+      `/api/blueify/lyrics/${pathKey}?artist=${encodeURIComponent(currentTrack.artist)}&title=${encodeURIComponent(
         currentTrack.title
-      )}${durParam}`
+      )}${durParam}`,
+      { cache: 'no-store' }
     )
       .then((r) => (r.ok ? r.json() : null))
       .then(

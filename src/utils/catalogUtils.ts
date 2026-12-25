@@ -1,7 +1,7 @@
 import type { GameSourceId } from './htmlRewriter';
 import { encodeProxyTargetPath } from './proxyPathCodec.ts';
 
-export type SourceKey = GameSourceId;
+export type SourceKey = GameSourceId | 'lilla';
 
 export interface CatalogSourceEntry {
   /** Upstream source key */
@@ -68,6 +68,7 @@ export interface CatalogFilterOptions {
 
 export const GAME_CATEGORIES = [
   'All',
+  'LILBIG4DEVS GAMES',
   'Platformer',
   'Shooter',
   'Racing',
@@ -82,6 +83,7 @@ export const GAME_CATEGORIES = [
 
 export const SOURCE_FILTERS: { id: 'all' | SourceKey; label: string }[] = [
   { id: 'all', label: 'All Libraries' },
+  { id: 'lilla', label: 'LILBIG4DEVS GAMES' },
   { id: 'playtab', label: 'PlayTab' },
   { id: 'doszone', label: 'DOS Zone' },
   { id: 'noah', label: "Noah's Tutoring" },
@@ -123,7 +125,7 @@ export function buildThumbUrl(thumb: CatalogThumb | null): string | null {
     return `/api/thumb/playtab-ext/p/${encodeProxyTargetPath(thumb.path)}`;
   }
   if (/^http:\/\//i.test(thumb.path)) return null;
-  if (thumb.path.startsWith('/assets/')) {
+  if (thumb.path.startsWith('/assets/') || thumb.path.startsWith('/host/')) {
     return thumb.path;
   }
   const clean = thumb.path.startsWith('/') ? thumb.path : `/${thumb.path}`;

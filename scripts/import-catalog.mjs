@@ -589,7 +589,31 @@ async function main() {
     ],
   };
 
-  const finalGames = [robloxItem, ...games.filter((g) => g.id !== 'roblox')];
+  const lillaItem = {
+    id: 'lilla',
+    title: 'Lilla',
+    desc: 'By LILBIG4DEV STUDIOS — WebXR 3D gorilla locomotion game with multiplayer lobbies, Be The Monster, and Don\'t Splash.',
+    cat: 'LILBIG4DEVS GAMES',
+    pop: 999998,
+    thumb: {
+      source: 'lilla',
+      path: '/host/lilla/assets/tex/Gilla_LoadingSanta.jpg',
+    },
+    sources: [
+      {
+        s: 'lilla',
+        sub: 'lilla',
+        l: 'Lilla',
+        p: '/index.html',
+      },
+    ],
+  };
+
+  const finalGames = [
+    robloxItem,
+    lillaItem,
+    ...games.filter((g) => g.id !== 'roblox' && g.id !== 'lilla'),
+  ];
 
   const tools = truffled.tools.map((t, idx) => ({
     id: `tool-${normalizeKey(t.title).replace(/\s+/g, '-') || idx}`,
@@ -606,6 +630,7 @@ async function main() {
     totalTools: tools.length,
     totalRawEntries: allRawGames.length,
     bySource: {
+      lilla: 1,
       playtab: playtab.length,
       doszone: doszone.length,
       noah: noah.length,
