@@ -35,9 +35,11 @@ interface InternalPlayer {
   title: string;
   isOwner: boolean;
   muted: boolean;
+  noMods: boolean;
   morph: string;
   inv: boolean;
   giant: boolean;
+  deviceId: string;
   area: string;
   lastState: PlayerStateData | null;
   ws: WebSocket;
@@ -117,12 +119,9 @@ function sanitizePlayerName(raw: unknown, fallback: string, isOwner: boolean): s
   const cleaned = String(raw || '')
     .replace(/[\r\n\t<>]/g, '')
     .trim()
-    .slice(0, 18);
-  const base = cleaned || fallback;
-  if (isOwner && !base.startsWith('[OWNER]')) {
-    return `[OWNER] ${base}`.slice(0, 22);
-  }
-  return base;
+    .slice(0, 24);
+  if (cleaned) return cleaned;
+  return isOwner ? 'LILBIG4DEV' : fallback;
 }
 
 function sanitizeColor(raw: unknown, fallback = '#38bdf8'): string {
@@ -163,6 +162,7 @@ export function attachLillaWebSocketServer(
 ): LillaWsController {
   const rooms = new Map<string, LillaRoom>();
   const socketRoomMap = new Map<number, string>(); // playerId -> roomKey
+  const bannedDevices = new Set<string>();
   let nextPlayerId = 1;
 
   const wss = new WebSocketServer({
@@ -578,7 +578,19 @@ export function attachLillaWebSocketServer(
     const cookieUser = authStore.verifySession(cookieToken || queryToken);
     const ticketUserKey = ownerTicket ? authStore.verifyScopedTicket('lilla-owner', ownerTicket) : null;
     const verifiedOwner = Boolean(cookieUser?.isOwner || ticketUserKey);
-    const defaultName = cookieUser?.username || `APE${String(playerId).padStart(3, '0')}`;
+    const rawDeviceId = String(parsed.searchParams.get('d') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+    if (!verifiedOwner && rawDeviceId && bannedDevices.has(rawDeviceId)) {
+      safeSend(ws, { t: 'banned', why: 'BANNED BY OWNER' });
+      setTimeout(() => {
+        try {
+          ws.close(4000, 'banned');
+        } catch {
+          // ignore
+        }
+      }, 150);
+      return;
+    }
+    const defaultName = verifiedOwner ? 'LILBIG4DEV' : cookieUser?.username || `APE${String(playerId).padStart(3, '0')}`;
 
     const initialMode = normalizeLillaMode(parsed.searchParams.get('mode'));
     const initialRoomCode = sanitizeLillaRoomCode(parsed.searchParams.get('room'));
@@ -593,17 +605,21 @@ export function attachLillaWebSocketServer(
       const room = getOrCreateRoom(mode, roomCode);
       const player: InternalPlayer = {
         id: playerId,
-        name: sanitizePlayerName(opts?.name ?? prevPlayer?.name, defaultName, verifiedOwner),
-        color: sanitizeColor(opts?.color ?? prevPlayer?.color, verifiedOwner ? '#f59e0b' : '#38bdf8'),
+        name: verifiedOwner
+          ? sanitizePlayerName(opts?.name ?? prevPlayer?.name ?? 'LILBIG4DEV', 'LILBIG4DEV', true)
+          : sanitizePlayerName(opts?.name ?? prevPlayer?.name, defaultName, false),
+        color: sanitizeColor(opts?.color ?? prevPlayer?.color, verifiedOwner ? '#00b7ff' : '#38bdf8'),
         lv: typeof opts?.lv === 'number' && opts.lv > 0 ? opts.lv : prevPlayer?.lv || 1,
         cos: Array.isArray(opts?.cos) ? opts.cos.slice(0, 9) : prevPlayer?.cos || [0, 0, 0, 0, 0, 0, 0, 0, 0],
         mon: typeof opts?.mon === 'string' && opts.mon ? opts.mon : prevPlayer?.mon || 'Grinner',
         title: verifiedOwner ? 'OWNER' : '',
         isOwner: verifiedOwner,
         muted: prevPlayer?.muted || false,
+        noMods: prevPlayer?.noMods || false,
         morph: prevPlayer?.morph || '',
         inv: prevPlayer?.inv || false,
         giant: prevPlayer?.giant || false,
+        deviceId: rawDeviceId,
         area: mode === 'be-the-monster' ? 'monster' : mode === 'dont-splash' ? 'splash' : 'base',
         lastState: null,
         ws,
@@ -715,7 +731,9 @@ export function attachLillaWebSocketServer(
       if (t === 'room' || t === 'join_server') {
         const nextMode = msg.mode ? normalizeLillaMode(msg.mode) : currentRoom.mode;
         const nextCode = sanitizeLillaRoomCode(msg.room || msg.roomCode || 'PUBLIC');
-        currentRoom = joinRoom(nextMode, nextCode);
+        if (nextMode !== currentRoom.mode || nextCode !== currentRoom.roomCode) {
+          currentRoom = joinRoom(nextMode, nextCode);
+        }
         return;
       }
 
@@ -979,6 +997,38 @@ export function attachLillaWebSocketServer(
           return;
         }
 
+        const kickPlayer = (target: InternalPlayer, byName: string) => {
+          if (target.isOwner) return;
+          safeSend(target.ws, { t: 'kicked', by: byName });
+          broadcastToRoom(currentRoom!, { t: 'leave', id: target.id }, target.id);
+          leaveCurrentRoom(target.id);
+          broadcastDirectory();
+          setTimeout(() => {
+            try {
+              target.ws.close(4000, 'kicked');
+            } catch {
+              // ignore
+            }
+          }, 150);
+        };
+
+        const banPlayer = (target: InternalPlayer, why: string) => {
+          if (target.isOwner) return;
+          if (target.deviceId) bannedDevices.add(target.deviceId);
+          broadcastToRoom(currentRoom!, { t: 'smite', id: target.id });
+          safeSend(target.ws, { t: 'banned', why });
+          broadcastToRoom(currentRoom!, { t: 'leave', id: target.id }, target.id);
+          leaveCurrentRoom(target.id);
+          broadcastDirectory();
+          setTimeout(() => {
+            try {
+              target.ws.close(4000, 'banned');
+            } catch {
+              // ignore
+            }
+          }, 150);
+        };
+
         if (t === 'adminAct') {
           const act = String(msg.act || '');
           const targetId = Number(msg.id);
@@ -996,42 +1046,47 @@ export function attachLillaWebSocketServer(
           }
           if (act === 'kill') {
             broadcastToRoom(currentRoom, { t: 'smite', id: targetId });
+            safeSend(target.ws, { t: 'smitten', id: targetId });
           } else if (act === 'kick') {
-            safeSend(target.ws, { t: 'kicked', by: me.name });
+            kickPlayer(target, me.name);
           } else if (act === 'ban') {
-            safeSend(target.ws, { t: 'banned', why: 'BANNED BY OWNER' });
+            banPlayer(target, 'BANNED BY OWNER');
           } else if (act === 'mute') {
             target.muted = !target.muted;
             broadcastToRoom(currentRoom, { t: 'mute', id: targetId, muted: target.muted });
           } else if (act === 'bring') {
             const h = me.lastState?.h;
             if (Array.isArray(h) && h.length >= 3) {
-              safeSend(target.ws, { t: 'warp', p: [h[0], h[1], h[2]] });
+              safeSend(target.ws, { t: 'force_teleport', x: h[0], y: h[1], z: h[2] });
             }
           } else if (act === 'tp') {
             const th = target.lastState?.h;
             if (Array.isArray(th) && th.length >= 3) {
-              safeSend(ws, { t: 'warp', p: [th[0], th[1], th[2]] });
+              safeSend(ws, { t: 'force_teleport', x: th[0], y: th[1], z: th[2] });
             }
           } else if (act === 'jail') {
-            safeSend(target.ws, { t: 'warp', p: currentRoom.jailPos || [0, 1.5, 0] });
+            const jp = currentRoom.jailPos || [0, 1.5, 0];
+            safeSend(target.ws, { t: 'force_teleport', x: jp[0], y: jp[1], z: jp[2] });
           }
           safeSend(ws, { t: 'adminOk', act, name: target.name });
           return;
         }
 
         if (t === 'ownerDeath') {
-          broadcastToRoom(currentRoom, { t: 'smite', id: Number(msg.id) });
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
+          broadcastToRoom(currentRoom, { t: 'smite', id: targetId });
+          if (target) safeSend(target.ws, { t: 'smitten', id: targetId });
           return;
         }
         if (t === 'ownerKick') {
           const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'kicked', by: me.name });
+          if (target) kickPlayer(target, me.name);
           return;
         }
         if (t === 'ownerBan') {
           const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'banned', why: String(msg.why || 'BAN HAMMER') });
+          if (target) banPlayer(target, String(msg.why || 'BAN HAMMER'));
           return;
         }
         if (t === 'ownerFreeze') {
@@ -1039,34 +1094,78 @@ export function attachLillaWebSocketServer(
           return;
         }
         if (t === 'ownerNoMods') {
-          const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'noMods', on: true });
-          broadcastToRoom(currentRoom, { t: 'zapped', id: Number(msg.id) });
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
+          if (target && !target.isOwner) {
+            target.noMods = !target.noMods;
+            safeSend(target.ws, { t: 'noMods', on: target.noMods });
+            broadcastToRoom(currentRoom, { t: 'zapped', id: targetId });
+          }
           return;
         }
         if (t === 'ownerTk') {
-          const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'tk', id: target.id, by: playerId, on: msg.on, v: msg.v });
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
+          if (target) {
+            broadcastToRoom(currentRoom, { t: 'tk', id: target.id, by: playerId, on: msg.on, v: msg.v });
+          }
           return;
         }
         if (t === 'ownerTkPos') {
-          const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'tkPos', id: target.id, p: msg.p });
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
+          if (target) {
+            broadcastToRoom(currentRoom, { t: 'tkPos', id: target.id, p: msg.p });
+          }
           return;
         }
         if (t === 'ownerTool') {
           broadcastToRoom(currentRoom, { t: 'ownerTool', id: playerId, tool: msg.tool, left: msg.left }, playerId);
           return;
         }
-        if (t === 'ownerCut' || t === 'ownerHit') {
-          const target = currentRoom.players.get(Number(msg.id));
+        if (t === 'ownerCut') {
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
           if (target) {
             safeSend(target.ws, {
-              t: t === 'ownerCut' ? 'cutYou' : 'hit',
+              t: 'cutYou',
               id: target.id,
               at: msg.at,
               v: msg.v,
               n: msg.n,
+              dmg: 65,
+            });
+            broadcastToRoom(currentRoom, {
+              t: 'kblood',
+              id: playerId,
+              a: 0.65,
+            });
+            broadcastToRoom(
+              currentRoom,
+              {
+                t: 'cut',
+                id: target.id,
+                by: playerId,
+                at: msg.at,
+                v: msg.v,
+                n: msg.n,
+              },
+              target.id
+            );
+          }
+          return;
+        }
+        if (t === 'ownerHit') {
+          const targetId = Number(msg.id);
+          const target = currentRoom.players.get(targetId);
+          if (target) {
+            broadcastToRoom(currentRoom, {
+              t: 'hit',
+              id: target.id,
+              by: playerId,
+              at: msg.at,
+              v: msg.v,
+              dmg: 45,
             });
           }
           return;
@@ -1077,7 +1176,10 @@ export function attachLillaWebSocketServer(
         }
         if (t === 'gunHit') {
           const target = currentRoom.players.get(Number(msg.id));
-          if (target) safeSend(target.ws, { t: 'shotYou', id: target.id, gun: msg.gun, zone: msg.zone, at: msg.at, dir: msg.dir });
+          if (target) {
+            safeSend(target.ws, { t: 'shotYou', id: target.id, gun: msg.gun, zone: msg.zone, at: msg.at, dir: msg.dir });
+            broadcastToRoom(currentRoom, { t: 'hit', id: target.id, by: playerId, at: msg.at, v: msg.dir, dmg: 35 });
+          }
           return;
         }
         if (t === 'eventStart') {
@@ -1127,6 +1229,68 @@ export function attachLillaWebSocketServer(
             if (Array.isArray(h) && h.length >= 3) {
               broadcastToRoom(currentRoom, { t: 'force_teleport', x: h[0], y: h[1], z: h[2] }, playerId);
             }
+          } else if (act === 'freeze_all') {
+            for (const p of currentRoom.players.values()) {
+              if (p.id !== playerId && !p.isOwner) {
+                broadcastToRoom(currentRoom, { t: 'freeze', id: p.id, s: 6 });
+              }
+            }
+          } else if (act === 'kill_all') {
+            for (const p of currentRoom.players.values()) {
+              if (p.id !== playerId && !p.isOwner) {
+                broadcastToRoom(currentRoom, { t: 'smite', id: p.id });
+                safeSend(p.ws, { t: 'smitten', id: p.id });
+              }
+            }
+          } else if (act === 'unban_all') {
+            bannedDevices.clear();
+            safeSend(ws, { t: 'serverToast', title: 'UNBANNED ALL', sub: 'ALL BANS CLEARED', bad: false });
+          } else if (act === 'all_names') {
+            const nextName = sanitizePlayerName(msg.name, 'LILBIG4DEV', false);
+            for (const p of currentRoom.players.values()) {
+              p.name = nextName;
+              broadcastToRoom(currentRoom, {
+                t: 'profile',
+                id: p.id,
+                name: p.name,
+                color: p.color,
+                lv: p.lv,
+                cos: p.cos,
+                mon: p.mon,
+                title: p.title,
+              });
+            }
+          } else if (act === 'all_colors') {
+            const nextCol = sanitizeColor(msg.color, '#00b7ff');
+            for (const p of currentRoom.players.values()) {
+              p.color = nextCol;
+              broadcastToRoom(currentRoom, {
+                t: 'profile',
+                id: p.id,
+                name: p.name,
+                color: p.color,
+                lv: p.lv,
+                cos: p.cos,
+                mon: p.mon,
+                title: p.title,
+              });
+            }
+          } else if (act === 'spawn_ragdoll') {
+            broadcastToRoom(currentRoom, {
+              t: 'ownerRagdoll',
+              id: playerId,
+              pos: Array.isArray(msg.pos) ? msg.pos.slice(0, 3) : null,
+              color: typeof msg.color === 'string' ? sanitizeColor(msg.color, '#00b7ff') : '#00b7ff',
+              count: Math.max(1, Math.min(8, Number(msg.count) || 1)),
+            });
+          } else if (act === 'clear_ragdolls') {
+            broadcastToRoom(currentRoom, { t: 'ownerClearRagdolls' });
+          } else if (act === 'sfx') {
+            broadcastToRoom(currentRoom, {
+              t: 'ownerSfx',
+              kind: String(msg.kind || 'go'),
+              pos: Array.isArray(msg.pos) ? msg.pos.slice(0, 3) : null,
+            });
           } else if (act === 'announce') {
             const text = String(msg.text || '').trim().slice(0, 120);
             if (text) {
